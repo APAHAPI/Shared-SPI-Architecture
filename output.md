@@ -978,3 +978,411 @@ The Stage 2 evidence in the section above remains the latest executed evidence.
 
 After this appendix, `git status` shows only `M output.md`; `git diff --stat`
 shows only that file; `git diff --check` is clean. No implementation file changed.
+
+---
+
+# Phase 2 Architecture Readiness Review
+
+## Assessment round 2 — expanded scope
+
+> This is a second, independent pass appended after the round-1 Phase 2 review
+> above. Round 1 is preserved unchanged and remains valid. This round adds
+> empirical two-instance host evidence, measured object sizes and memory
+> arithmetic, SPI bandwidth calculations, a diagnostics/observability review, and
+> the verdict taxonomy requested for this pass.
+
+| Item | Value |
+|---|---|
+| Review date | 2026-11-29 |
+| Repository HEAD | `5824dc3` — `Update output.md` |
+| Source baseline | `60aef72` (Stage 2). `git diff --name-status 60aef72..HEAD` still shows only `M output.md`. |
+| Working tree at start | Clean (`git status --porcelain` empty). |
+| Scope | Two-sensor Phase 2 readiness across all seven requested areas. |
+| Changes | Documentation only, this appended section. |
+
+## 1. Executive verdict
+
+**READY WITH BLOCKERS.**
+
+The per-sensor architecture is genuinely multi-instance: there is no mutable
+static or global state in `src/`, each `Sensor` owns its own SHTP transport, SH-2
+client, output encoder, buffers, sequence numbers and recovery state, and the
+shared SPI bus manager serialises transactions correctly for a single-task loop.
+A host probe with two live `Sensor` objects on one shared sink booted both to
+`Streaming` and produced independent per-sensor counters (evidence below).
+
+It is **not** ready to connect a second physical sensor without specific changes,
+because three things are missing above the per-sensor layer:
+
+1. nothing validates that the two sensors' CS/INT/NRST/WAKE pins and bus configs
+   are distinct (B-1);
+2. the binary output stream has no single owner, so two sensors emit two
+   independent frame sequences and two `Hello` frames into one sink (B-2);
+3. the diagnostics needed to satisfy the Phase 2 acceptance criteria are partly
+   unattributed or never populated (B-3, B-4).
+
+None of these requires reworking the HAL or the SHTP/SH-2 core. All are
+incremental, host-testable changes. The blockers are in orchestration,
+validation and observability, not in the protocol engine.
+
+## 2. Blocking findings (before the second sensor is connected)
+
+### B-1 — No cross-sensor pin or bus validation
+
+- **Severity:** High (physical correctness).
+- **Location:** `Sensor::begin()` (`src/BNO085Sensor.cpp:40-57`),
+  `SpiBusManager::begin()` (`src/hal/SpiBusManager.cpp:17-45`).
+- **Evidence:** `begin()` validates only this sensor's own `csPin`, report type,
+  interval and SPI clock. Two sensors with the same `csPin`, `intPin`,
+  `resetPin` or `wakePin` are accepted. `SpiBusManager::begin()` returns `Ok` on a
+  second call without comparing pins, clock or timeout, so a second
+  `ManagerConfig` is silently ignored. `Status::DuplicatePin` and
+  `ErrorCode::DuplicatePin` exist (`src/BNO085Types.h:105`,
+  `src/BNO085Types.h:84`) but are never returned.
+- **Why it matters:** a duplicated CS pin asserts both devices at once and drives
+  two push-pull MISO outputs onto one line; a duplicated NRST resets a sensor the
+  application believes is independent. This is a wiring-class fault that the
+  library currently cannot detect, and it is exactly the class of error a
+  two-sensor bring-up produces.
+- **Action:** add one owner that validates the full sensor table before starting
+  any device (duplicate CS, duplicate INT/RST/WAKE, sensor pin colliding with
+  SCK/MISO/MOSI, index range, one bus config) and returns the failing index.
+- **Code change now:** Yes — minimum viable `Manager`/validator (M1).
+
+### B-2 — Binary output has no single writer; sequences and `Hello` collide
+
+- **Severity:** High (silent data-identity corruption), conditional on binary
+  output being enabled.
+- **Location:** `src/BNO085Sensor.h:104`, `src/BNO085Sensor.cpp:18`, `:75`,
+  `:116-118`; `src/output/BinaryEncoder.cpp:11`, `:48`, `:105-115`.
+- **Evidence (static):** each `Sensor` constructs its own `BinaryEncoder`; each
+  encoder has its own `sequence_` starting at 0; each `Sensor::begin()` emits its
+  own `Hello`. `docs/ARCHITECTURE.md:235-285` assigns the output frame sequence
+  to exactly one encoder and the sink to a single writer.
+- **Evidence (empirical, this review):** two `Sensor` instances with two mock
+  HALs and one shared sink produced:
+
+  ```text
+  frame 1 type=0x7F seq=0 len=10 payload0=1   <- Hello, sensorCount=1
+  frame 2 type=0x7F seq=0 len=10 payload0=1   <- second Hello, sensorCount=1
+  frame 3 type=0x01 seq=1 len=24 payload0=0
+  frame 4 type=0x12 seq=2 len=16 payload0=0
+  frame 5 type=0x01 seq=1 len=24 payload0=1
+  frame 6 type=0x12 seq=2 len=16 payload0=1
+  ```
+
+  The global sequence is `0,0,1,2,1,2`: non-monotonic, with two startup `Hello`
+  frames each claiming one sensor. CRCs are valid throughout, so the corruption
+  is silent to a host that trusts the documented contract
+  (`docs/API.md:385-387`).
+- **Why it matters:** every frame is affected, not just startup. Any host-side
+  gap/loss accounting is invalid for multi-sensor binary output.
+- **Action:** move the encoder to the manager (one sequence, one `Hello`, one
+  periodic manager record), or define a v2 header with `sensorId` and per-sensor
+  sequence lanes. Until then, disable binary output for the two-sensor bench run.
+- **Code change now:** Yes if binary mode is part of the first test; otherwise
+  disable it in the example (M2).
+
+### B-3 — Advertisement log line omits the sensor ID
+
+- **Severity:** Medium (diagnosis, not control).
+- **Location:** `Sh2Client::onAdvertisement` area, `src/sh2/Sh2Client.cpp:60-62`.
+- **Evidence:** the Info line that reports the advertisement has no `s%u`
+  prefix, while every other sensor-scoped line in `BNO085Sensor.cpp` and
+  `Sh2Client.cpp` uses one.
+- **Why it matters:** with two sensors booting at once, the only line that proves
+  which device answered first cannot be attributed. It also breaks any
+  screen-scrape validation of the boot sequence.
+- **Action:** prefix it with `s%u`, then audit every log call for an owner token.
+- **Code change now:** Yes — one-line change (M3).
+
+### B-4 — The bus/latency counters required by the acceptance criteria are dead
+
+- **Severity:** Medium (verification cannot be performed).
+- **Location:** `src/BNO085Types.h:211-215`; population in
+  `src/BNO085Sensor.cpp:593-611`; `src/hal/SpiBusManager.h:51`.
+- **Evidence:** `Diagnostics::csTransactions`, `spiTransfers`, `busTimeouts` and
+  `transferBytes` are declared but never incremented anywhere in `src/`.
+  `Diagnostics::spiErrors` is populated from SHTP RX/TX errors
+  (`src/BNO085Sensor.cpp:603`), not from `SpiBusManager::busErrors_`, which is
+  only readable by whoever holds the bus object (used by the hardware probe
+  sketches, not by `Sensor` or any manager).
+- **Why it matters:** `docs/PLAN.md:69-81` requires zero steady-state
+  `spiErrors`, `busTimeouts`, `badFrag`, `oversize` and `seqGaps`. Two of those
+  counters currently read zero by construction, so the criterion would pass
+  vacuously and hide a real bus fault.
+- **Action:** either wire the shared bus counters into the manager diagnostics, or
+  remove the dead fields and add explicit bus counters that are actually
+  incremented and surfaced.
+- **Code change now:** Yes before the acceptance run (M3).
+
+### B-5 — Runtime `configure()` is unsound and must stay out of the first test
+
+- **Severity:** Medium-High.
+- **Location:** `src/BNO085Sensor.cpp:519-534`; `src/sh2/Sh2Client.cpp:236-245`,
+  `:413-447`.
+- **Evidence:** `configure()` sends Set Feature, then immediately writes
+  `cfg_.intervalUs` to the requested value and returns. It does not arm
+  `expectFeatureResponse()`, does not wait for the hub's `0xFC`, and does not
+  update `grantedIntervalUs`. The subsequent `0xFC` is counted as unsolicited.
+  `handleGetFeatureResponse()` matches only `report[1] == featureId_`, so a stale
+  response for the same report can satisfy a later wait. `checkSilence()` uses
+  `cfg_.intervalUs`, so a rejected or clamped request can cause a false
+  `Degraded`/`NoReports` and an unnecessary recovery.
+- **Why it matters:** the boot path is correct because it arms the wait
+  (`src/BNO085Sensor.cpp:341-377`); only the runtime path is unprotected. A
+  false recovery during a two-sensor run looks exactly like a shared-bus fault
+  and would mislead the Phase 2 investigation.
+- **Action:** for the bench test, do not call `configure()`; set the interval in
+  `SensorConfig`. Before Phase 2 exit, give it the same bounded verify path as
+  boot, with a request generation and a stale-response guard.
+- **Code change now:** No if the example never calls it; Yes before exposing it.
+
+## 3. Non-blocking findings (important, do not block first contact)
+
+- **N-1 — No global scheduler.** Only `Sensor::update()`'s per-sensor budget
+  exists (`src/BNO085Sensor.cpp:296`). A sequential app loop is adequate for two
+  sensors; a manager-owned round-robin with a rotating cursor, pending mask and
+  global budget is required before Phase 2 exit and for 20 sensors. The budget is
+  checked *after* each transfer, so one legal 512-byte transfer can overshoot
+  `serviceBudgetUs` to ~4.1 ms at 1 MHz.
+- **N-2 — INT does not block, init can.** `update()` services only when INT is
+  asserted and otherwise returns; it never waits for a report. The blocking
+  segments are `prepareWrite()` (up to 2 ms, `src/hal/Esp32SpiHal.cpp:180-190`)
+  and `pulseReset()` (~1 ms, `:193-203`), both outside the service-budget loop.
+  During init/recovery one sensor can delay the other by ~3 ms, under one 10 ms
+  report period, so it cannot by itself drop a 100 Hz report — but it does exceed
+  the 2 ms budget and must be accounted for by the scheduler.
+- **N-3 — Stale-command association.** `handleCommandResponse()` logs a
+  sequence-echo mismatch but does not reject it
+  (`src/sh2/Sh2Client.cpp:210-215`). Latent today because Set Feature completes on
+  send; becomes reachable with repeated configuration.
+- **N-4 — Bus ownership is unverified.** `endTransaction(csPin)` never compares
+  the passed pin with `activeCsPin_` (`src/hal/SpiBusManager.cpp:180-197`), and
+  `begin()` accepts a mismatched second bus config. Harmless in the current
+  single-task code; a HAL bug or second task could deassert the wrong CS.
+- **N-5 — Lock timeout shorter than a legal transfer.** `busTimeoutUs` = 2000 µs
+  (`src/BNO085Types.h:346`) versus a worst-case 512-byte transfer at 1 MHz of
+  ~4.1 ms. No contention exists in a single-task loop; document the constraint or
+  raise the bound before multi-task use.
+- **N-6 — Wake timeout returns success.** `prepareWrite()` continues after the
+  2 ms wake timeout and the write is attempted anyway. Deliberate Stage 2
+  fallback; decide the production policy (clean failure vs best effort).
+- **N-7 — Timing constants are hard-coded.** 2 ms wake wait
+  (`src/hal/Esp32SpiHal.cpp:9`) and 250 ms feature-apply window
+  (`src/BNO085Sensor.cpp:12`). Move into `ManagerConfig` for scaling/tuning.
+- **N-8 — `resetGroup` is inert.** Declared at `src/BNO085Types.h:306`, never
+  read. Shared NRST is neither implemented nor validated; the bench must use
+  independent reset pins.
+- **N-9 — Inline output, no drain.** Quaternion and status frames are written
+  from the report path (`src/BNO085Sensor.cpp:549-568`). A slow sink lengthens
+  that sensor's service and therefore the loop. No aggregator/drain queue exists.
+- **N-10 — Config lifetime.** `Esp32SpiHal` stores `const ManagerConfig*` and
+  `const SensorConfig*` (`src/hal/Esp32SpiHal.h:39-42`); configs must outlive the
+  sensor. The manager must own stable copies.
+- **N-11 — Unused surface.** `getFeature()`, `writeManagerDiagnostics()`,
+  `Sensor::get()` (always false), `allowGrvFallback` and the extra-report array
+  are unused. Remove or wire up; unused API invites false assumptions.
+
+## 4. Resource analysis (measured sizes, calculated traffic)
+
+Object sizes were measured on the host build (MSVC x64, `sizeof`, out-of-tree
+probe). ESP32-S3 is 32-bit, so pointer-bearing structs will be slightly smaller;
+treat the table as an upper bound and the 20-sensor total as an estimate.
+
+| Object | Size | Notes |
+|---|---:|---|
+| `Sensor` | 1744 B | includes transport, SH-2, encoder, logger, diagnostics |
+| `ShtpTransport` | 1040 B | of which 896 B are fixed buffers |
+| — `rxTransfer_` | 512 B | `BNO085_RX_TRANSFER_BYTES` |
+| — `rxPayload_` | 320 B | assembly buffer for the 272-byte advertisement |
+| — `txTransfer_` | 64 B | Set Feature / command frames |
+| `Sh2Client` | 144 B | product, pending command/feature, stats |
+| `BinaryEncoder` | 120 B | one per sensor today |
+| `Logger` | 16 B | 192-byte line buffer is stack, per call |
+| `Diagnostics` | 176 B | counters only |
+| `Quaternion` | 44 B | latest sample |
+| `ManagerConfig` | 72 B | one shared copy |
+| `SensorConfig` | 48 B | per sensor |
+
+- **Per sensor:** ~1.7 KB object + 48 B config, dominated by the 896 B of SPI
+  buffers. Nothing is heap-allocated in `src/`; a `grep` for
+  `new|malloc|calloc|realloc|std::vector` finds no allocation.
+- **Two sensors:** ~3.5 KB objects + ~96 B configs + 72 B manager config
+  ≈ **3.7 KB**. Negligible against the 24,640 B baseline globals.
+- **20 sensors:** ~34.9 KB objects + 960 B configs ≈ **36 KB** (≈33–35 KB on
+  ESP32). Baseline globals 24,640 B would rise to roughly 60 KB of the 320 KB
+  RAM budget (~19%), leaving ~267 KB. This fits, but it is an estimate; the
+  scheduler mask static assertion caps the count at 32 for a reason
+  (`src/BNO085Config.h:63-64`).
+- **Stack:** one sequential update path; ~192 B per log call plus locals. Two
+  sensors do not double stack use. Init and logging are the deepest paths;
+  measure with `uxTaskGetStackHighWaterMark` on hardware rather than assuming.
+- **Heap fragmentation:** none today; adding the manager with fixed arrays avoids
+  it. Do not introduce per-report allocation.
+
+**SPI traffic** (Rotation Vector, 14-byte payload, 4-byte SHTP header, one CS per
+transfer, 18 B on the wire per report):
+
+| Scenario | Reports/s | Bytes/s | Bus duty at 1 MHz | At 3 MHz |
+|---|---:|---:|---:|---:|
+| 1 sensor @ 100 Hz | 100 | 1.8 kB | 1.4% | 0.5% |
+| 2 sensors @ 100 Hz | 200 | 3.6 kB | 2.9% | 1.0% |
+| 20 sensors @ 100 Hz | 2000 | 36 kB | 28.8% | 9.6% |
+
+Bandwidth is not the constraint at 20 sensors; **service time is**. At ~144 µs
+of clocking plus ~50–100 µs of fixed per-transfer overhead, one report costs
+roughly 0.2–0.25 ms. A full 20-sensor sweep is ~4–5 ms, which cannot fit the
+documented 2 ms global budget every 10 ms period. Two sensors cost ~0.4–0.5 ms
+per sweep and fit comfortably. These are byte-and-clock calculations, not
+measurements.
+
+## 5. Diagnostics and observability
+
+Per-sensor state, counters and logs are structured for attribution: `s%u` is used
+in `BNO085Sensor.cpp` and in most of `Sh2Client.cpp`, and `Diagnostics` is
+per-instance. The gaps are:
+
+1. the advertisement line has no sensor ID (B-3);
+2. the bus/latency counters are never updated and the real bus error counter is
+   not reachable from `Sensor::diagnostics()` (B-4);
+3. there is no manager-level line (cursor, budget, `maxUpdateUs`, aggregate
+   drops), because there is no manager;
+4. periodic status is per sensor on its own timer, so N sensors produce N status
+   frames per interval — fine, but it doubles the frame rate on a shared sink and
+   must be counted in the output budget.
+
+**Minimal format for the two-sensor test** (machine-parsable, one owner per
+line):
+
+```text
+[   12.345] I init  s0 state=streaming granted=10000us req=10000us
+[   12.346] I init  s1 state=streaming granted=10000us req=10000us
+[   12.900] I mgr   n=2 streaming=2 cursor=1 maxUpdateUs=412 busErr=0 drops=0
+[   13.010] W bus   cs-conflict s1 cs=10 owner=s0
+```
+
+Rules: every sensor-scoped line begins with `s<index>`; shared lines use `bus` or
+`mgr`; log the granted interval, never only the requested one; report counters on
+a slow cadence, never per report; include the bus error counter in the manager
+line. Acceptance: a `grep` finds zero sensor-relevant lines without an owner
+token.
+
+## 6. 20-sensor scalability assessment
+
+**Not ready, and not because of RAM.** The fixed per-sensor footprint (~1.7 KB)
+fits 20 instances comfortably. The limits are elsewhere:
+
+1. **No manager/scheduler.** Without a rotating cursor and pending mask there is
+   no fairness mechanism; a backlogged or stuck sensor is revisited only after
+   every other sensor, and `maxTransfersPerVisit = 3` bounds one visit but not
+   the loop.
+2. **Global budget is arithmetically infeasible at the current defaults.** A
+   20-sensor 100 Hz sweep is ~4–5 ms against a 2 ms `serviceBudgetUs`, and one
+   legal 512-byte transfer alone can take ~4.1 ms.
+3. **Output identity has no owner.** Twenty encoders on one sink would produce
+   twenty interleaved sequences and twenty `Hello` frames.
+4. **No shared-reset topology.** `resetGroup` is inert, so a carrier board that
+   ties NRST would reset every sensor with no coordinated re-init.
+5. **No pin budget plan.** CS + INT + NRST + WAKE per sensor is 80 GPIOs at 20
+   sensors, beyond any ESP32 variant; the design must define which signals are
+   optional, polled, or shared before 20 is a real target.
+6. **No aggregator/drain and no PC-side demultiplexer**, so sustained
+   multi-sensor output has no back-pressure story and no verification tool.
+
+The 20-sensor target is plausible structurally — per-sensor isolation and the
+shared bus are correct — but it is not demonstrated, measured or scheduled.
+
+## 7. Recommended minimum changes before Phase 2
+
+Ordered; M1–M4 are the gate for connecting the second sensor, M5–M6 the gate for
+Phase 2 exit.
+
+| ID | Change | Files | Gate |
+|---|---|---|---|
+| M1 | Minimal manager/validator: one bus config copy, stable config copies, unique CS/INT/NRST/WAKE, bus-pin collision check, assigned indices, clean partial-start rollback | `src/BNO085Manager.*` (new), `src/BNO085Multi.h`, tests | Before 2nd sensor |
+| M2 | Single output writer: one encoder/sequence/`Hello` in the manager, or a v2 header with per-sensor lanes; until then disable binary mode | `src/output/BinaryEncoder.*`, `src/BNO085Sensor.*`, manager | Before binary test |
+| M3 | Diagnostics: add `s%u` to the advertisement line, wire real bus counters into manager diagnostics, add the manager status line | `src/sh2/Sh2Client.cpp`, `src/hal/SpiBusManager.*`, manager | Before 2nd sensor |
+| M4 | `examples/02_TwoSensors`: shared bus, independent CS/INT/NRST/WAKE, text output, no `configure()`, no shared reset/WAKE | new example | Before 2nd sensor |
+| M5 | Round-robin scheduler with global budget, rotating cursor, stuck-INT counter, fairness tests (2 and 20 mock HALs) | manager, `Sensor::update(budget)` | Phase 2 exit |
+| M6 | Runtime `configure()` verify path: arm the feature wait, generation guard, granted interval, bounded error/retry; reject stale command echoes | `src/BNO085Sensor.cpp`, `src/sh2/Sh2Client.*` | Phase 2 exit (or keep API disabled) |
+
+Keep the approved single-sensor path untouched: `Sensor`'s existing constructor,
+the `01_SingleSensor` example, the v1 frame layout, and the continuous-CS
+contract. For N=1 the M2 output must be byte-identical to today's stream; add a
+golden-frame test before refactoring.
+
+## 8. Suggested two-sensor validation sequence
+
+1. **Host first.** Two mock HALs: both reach `Streaming`, counters stay
+   independent, the output stream has one `Hello` and a monotonic sequence.
+   Re-run the full suite (63 cases / 449 checks) and static analysis.
+2. **Wiring check, unpowered.** Continuity and isolation: two distinct CS, two
+   distinct INT, two distinct NRST, two distinct WAKE/PS0; PS1 HIGH at reset;
+   common ground; no CS tied to another sensor's CS.
+3. **Single sensor on the new harness.** Confirm the Stage 2 baseline still boots
+   and streams at 100 Hz, 1 MHz, text output. This isolates harness faults from
+   two-sensor faults.
+4. **Add sensor 1.** Boot one device at a time first (hold the other in reset),
+   then release both. Confirm both reach `Streaming` and hold 100 Hz for 30 min.
+5. **Independence.** Rotate sensor 0 only; verify sensor 1's quaternion stream is
+   unchanged. Repeat for sensor 1. Verify logs attribute every event.
+6. **Bus trace.** Logic analyser: exactly one CS low per transaction, no
+   overlapping CS, one continuous CS per SHTP transfer, mode 3, MSB first.
+7. **Fault isolation.** Unplug sensor 1 mid-run: sensor 0 must keep streaming;
+   reconnect and confirm only sensor 1 recovers. Repeat for sensor 0.
+8. **Counters.** `spiErrors`, `busTimeouts`, `badFrag`, `oversize`, `seqGaps`,
+   `sh2Timeouts` zero in steady state — valid only after M3 wires the counters.
+9. **Binary mode, only after M2.** One `Hello` with `sensorCount=2`, monotonic
+   global sequence, correct per-frame `sensorId`, valid CRC.
+10. **Clock raise last.** Repeat 3 MHz only after the 1 MHz trace is clean.
+
+## 9. Tests and builds run (actual results)
+
+| Command | Result |
+|---|---|
+| `test\native\build_msvc.bat` | PASS — 63 cases, **449 checks, 0 failures** |
+| `build\analyze_msvc.bat` | Exit **0**, no findings reported |
+| `arduino-cli compile --fqbn esp32:esp32:esp32s3 --library . examples\01_SingleSensor` | Success — **327,274 B flash (24%)**, **24,640 B RAM (7%)** |
+| Out-of-tree two-instance probe (mock HAL, shared sink) | Both `begin()` ok; both reached `streaming`; each decoded 1 report; captured **two `Hello` frames with `seq=0`** and duplicated per-sensor sequences `0,0,1,2,1,2` |
+
+The probe was built and run in `%TEMP%` against the repository sources; it did not
+create, modify or stage any repository file. It validates coexistence and
+identity behavior, not timing or throughput, and its scripted sequence did not
+capture a quaternion frame, so it does not prove sustained streaming.
+
+`git status --porcelain` was empty at the start of this round and HEAD is
+`5824dc3`. No build output was added to the repository.
+
+## 10. Files inspected
+
+`src/BNO085Sensor.h/.cpp`, `src/BNO085Types.h/.cpp`, `src/BNO085Config.h`,
+`src/BNO085Multi.h`, `src/hal/SpiBusManager.h/.cpp`,
+`src/hal/Esp32SpiHal.h/.cpp`, `src/hal/IHal.h`,
+`src/shtp/ShtpTransport.h/.cpp`, `src/sh2/Sh2Client.h/.cpp`,
+`src/sh2/Sh2Codes.h/.cpp`, `src/sh2/Sh2Reports.*`,
+`src/output/BinaryEncoder.h/.cpp`, `src/output/OutputProtocol.h`,
+`src/output/IOutputSink.h`, `src/output/ArduinoSink.h`, `src/diag/Logger.h/.cpp`,
+`examples/01_SingleSensor/01_SingleSensor.ino`, `test/native/test_main.cpp`,
+`test/native/mock_hal.h`, `test/hardware/01_HeaderProbe`,
+`test/hardware/02_TransportDrain`, `README.md`, `docs/ARCHITECTURE.md`,
+`docs/API.md`, `docs/PLAN.md`, `docs/PHASE1-NOTES.md`.
+
+## 11. Limitations
+
+- No physical hardware, no COM11 interaction, no wiring change, no flash, no
+  logic-analyser capture, no 3 MHz run and no soak test were performed.
+- The two-instance probe used a mock HAL; it proves state isolation and output
+  identity behavior, not real bus timing or interrupt behavior.
+- Object sizes are host (x64) measurements; ESP32-S3 figures are smaller and are
+  labelled estimates, as are the bandwidth and service-time calculations.
+- The 20-sensor total is arithmetic, not a build or a memory measurement.
+- This round did not re-run the Stage 2 physical evidence; it remains as
+  recorded above.
+
+## 12. Read-only confirmation
+
+No source, test, example, document or report file was modified. No build artifact
+was added to the repository. Nothing was staged, committed, pushed, reset,
+checked out or discarded. No firmware was flashed and no serial port was opened.
+The only change is this appended `output.md` section.
