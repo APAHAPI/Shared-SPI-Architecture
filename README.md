@@ -20,10 +20,10 @@ Kept deliberately granular. "Compiles" is not "works", and simulated is not phys
 
 | Category | State |
 | --- | --- |
-| Implemented | HAL, shared SPI bus manager, per-instance SHTP transport, minimal SH-2 (product ID, reset, set/get feature, Rotation Vector), `Sensor` state machine with bounded automatic recovery, CRC-framed binary output with loss accounting, single-sensor example, host test suite |
-| Compiled | `esp32:esp32:esp32s3`, ESP32 Arduino core 3.3.12 — 326 806 B flash (24 %), 24 640 B static RAM (7 %) for the example (`--warnings all`, no diagnostics) |
-| Host-unit-tested | 61 cases / 438 checks, 0 failures (MSVC 2022, `test/native`); `cl /analyze` 0 warnings |
-| Simulated | Mock-HAL models CS assertion/deassertion and transaction boundaries; single device. No 20-instance simulation yet |
+| Implemented | HAL, shared SPI bus manager, per-instance SHTP transport, minimal SH-2 (product ID, reset, set/get feature, Rotation Vector), `Sensor` state machine with bounded automatic recovery, CRC-framed binary output with loss accounting, single-sensor example, host test suite, and a minimal multi-sensor `Manager` with pin validation and partial-start rollback (M1) |
+| Compiled | `esp32:esp32:esp32s3`, ESP32 Arduino core 3.3.12 — 327 274 B flash (24 %), 24 640 B static RAM (7 %) for the example (`--warnings all`, no diagnostics) |
+| Host-unit-tested | 78 cases / 590 checks, 0 failures (MSVC 2022, `test/native`); `cl /analyze` 0 warnings |
+| Simulated | Mock-HAL models CS assertion/deassertion and transaction boundaries; manager tests cover two instances and rollback. No 20-instance simulation yet |
 | Physically tested | Stages 1–2 with the continuous-CS read fix: ESP32-S3 + Adafruit BNO085 on COM11 (CH343 UART bridge), SPI mode 3 @ 1 MHz. Boot after reset **93.9 ms**; the **276 B channel-0 advertisement** (272-byte payload) is read in **one CS assertion**; `oversize=0`, `badFrag=0`, `seqGaps=0`; 0 bus errors, 0 lock timeouts |
 | Blocked | Product ID (`product=0x00000000`, `sh2-timeout`): PS0/WAKE is tied HIGH instead of wired to a GPIO, so writes with INT idle are ignored. SH-2 init and streaming were not reached |
 

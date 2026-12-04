@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "BNO085Sensor.h"
+#include "BNO085Manager.h"
 #include "diag/Logger.h"
 #include "output/BinaryEncoder.h"
 #include "sh2/Sh2Client.h"
@@ -268,6 +269,48 @@ void finishBootToStreaming(SensorFixture& fx) {
   fx.hal.queuePacket(makePacket(2, 1, makeGetFeatureResponse(0x05, 10000)));
   fx.sensor.update();
   CHECK(fx.sensor.state() == bno085::State::Streaming);
+}
+
+// ---------------------------------------------------------------------------
+// Manager fixtures
+// ---------------------------------------------------------------------------
+struct ManagerTable {
+  test::MockHal hal[2];
+  bno085::SensorConfig configs[2];
+  bno085::IHal* hals[2];
+
+  ManagerTable() : hal(), configs(), hals() {
+    configs[0] = bno085::SensorConfig(10, 9, 8);
+    configs[0].wakePin = 14;
+    configs[1] = bno085::SensorConfig(7, 6, 5);
+    configs[1].wakePin = 4;
+    hals[0] = &hal[0];
+    hals[1] = &hal[1];
+  }
+};
+
+bno085::ManagerConfig managerConfigForTest() {
+  bno085::ManagerConfig cfg;
+  cfg.log = nullptr;
+  cfg.emitBinaryFrames = false;
+  cfg.statusIntervalMs = 0;
+  return cfg;
+}
+
+// Drives one manager-owned sensor through the normal boot exchange.
+void driveManagedSensor(bno085::Sensor& sensor, test::MockHal& hal) {
+  hal.queuePacket(makePacket(0, 0, std::vector<uint8_t>(8, 0x42)));
+  hal.queuePacket(makePacket(1, 0, std::vector<uint8_t>(1, 0x01)));
+  sensor.update();
+
+  hal.queuePacket(makePacket(2, 0, makeProductId(10004158u, 1u, 2, 3, 1)));
+  sensor.update();
+
+  sensor.update();  // set-feature
+  sensor.update();  // -> get-feature stage
+
+  hal.queuePacket(makePacket(2, 1, makeGetFeatureResponse(0x05, 10000)));
+  sensor.update();
 }
 
 // ---------------------------------------------------------------------------
@@ -1438,6 +1481,377 @@ void testSensorRecoverBackoff() {
   CHECK(fx.sensor.state() == bno085::State::Booting);
 }
 
+// ---------------------------------------------------------------------------
+// Manager (M1)
+// ---------------------------------------------------------------------------
+void testManagerSingleSensor() {
+  ManagerTable t;
+  bno085::Manager mgr;
+  const bno085::Status st =
+      mgr.begin(managerConfigForTest(), t.hals, t.configs, 1);
+
+  CHECK(st.ok());
+  CHECK(mgr.active());
+  CHECK(mgr.count() == 1);
+  CHECK(mgr.sensor(0) != nullptr);
+  CHECK(mgr.sensor(1) == nullptr);
+  CHECK(mgr.sensor(0)->index() == 0);
+  CHECK(mgr.sensor(0)->state() == bno085::State::Booting);
+  CHECK(mgr.config(0).csPin == 10);
+  CHECK(mgr.managerConfig().spiHz == managerConfigForTest().spiHz);
+  CHECK(t.hal[0].beginCalls == 1);
+  CHECK(t.hal[1].beginCalls == 0);
+
+  mgr.end();
+  CHECK(!mgr.active());
+  CHECK(mgr.count() == 0);
+  CHECK(mgr.sensor(0) == nullptr);
+  CHECK(t.hal[0].endCalls == 1);
+}
+
+void testManagerTwoSensors() {
+  ManagerTable t;
+  bno085::Manager mgr;
+  CHECK(mgr.begin(managerConfigForTest(), t.hals, t.configs, 2).ok());
+
+  CHECK(mgr.count() == 2);
+  CHECK(mgr.sensor(0)->index() == 0);
+  CHECK(mgr.sensor(1)->index() == 1);
+  CHECK(mgr.config(0).csPin == 10);
+  CHECK(mgr.config(1).csPin == 7);
+  CHECK(t.hal[0].beginCalls == 1);
+  CHECK(t.hal[1].beginCalls == 1);
+  CHECK(mgr.sensor(0)->state() == bno085::State::Booting);
+  CHECK(mgr.sensor(1)->state() == bno085::State::Booting);
+}
+
+void testManagerDuplicateCs() {
+  ManagerTable t;
+  t.configs[1].csPin = t.configs[0].csPin;
+  bno085::Manager mgr;
+  const bno085::Status st =
+      mgr.begin(managerConfigForTest(), t.hals, t.configs, 2);
+
+  CHECK(st.code == bno085::Status::DuplicatePin);
+  CHECK(st.sensorId == 1);
+  CHECK(!mgr.active());
+  CHECK(mgr.count() == 0);
+  CHECK(mgr.sensor(0) == nullptr);
+  CHECK(t.hal[0].beginCalls == 0);
+  CHECK(t.hal[1].beginCalls == 0);
+}
+
+void testManagerDuplicateInt() {
+  ManagerTable t;
+  t.configs[1].intPin = t.configs[0].intPin;
+  bno085::Manager mgr;
+  const bno085::Status st =
+      mgr.begin(managerConfigForTest(), t.hals, t.configs, 2);
+
+  CHECK(st.code == bno085::Status::DuplicatePin);
+  CHECK(st.sensorId == 1);
+  CHECK(!mgr.active());
+  CHECK(t.hal[0].beginCalls == 0);
+  CHECK(t.hal[1].beginCalls == 0);
+}
+
+void testManagerDuplicateNrst() {
+  ManagerTable t;
+  t.configs[1].resetPin = t.configs[0].resetPin;
+  bno085::Manager mgr;
+  const bno085::Status st =
+      mgr.begin(managerConfigForTest(), t.hals, t.configs, 2);
+
+  CHECK(st.code == bno085::Status::DuplicatePin);
+  CHECK(st.sensorId == 1);
+  CHECK(!mgr.active());
+}
+
+void testManagerDuplicateWake() {
+  ManagerTable t;
+  t.configs[1].wakePin = t.configs[0].wakePin;
+  bno085::Manager mgr;
+  const bno085::Status st =
+      mgr.begin(managerConfigForTest(), t.hals, t.configs, 2);
+
+  CHECK(st.code == bno085::Status::DuplicatePin);
+  CHECK(st.sensorId == 1);
+  CHECK(!mgr.active());
+}
+
+// A pin may not be reused across roles either: sensor 1's INT cannot be
+// sensor 0's CS.
+void testManagerCrossRolePinReuse() {
+  ManagerTable t;
+  t.configs[1].intPin = t.configs[0].csPin;
+  bno085::Manager mgr;
+  const bno085::Status st =
+      mgr.begin(managerConfigForTest(), t.hals, t.configs, 2);
+
+  CHECK(st.code == bno085::Status::DuplicatePin);
+  CHECK(st.sensorId == 1);
+  CHECK(!mgr.active());
+}
+
+void testManagerRejectsControlPinOnBusPin() {
+  const int8_t busPins[3] = {12, 13, 11};
+  for (int k = 0; k < 3; ++k) {
+    ManagerTable t;
+    bno085::ManagerConfig cfg = managerConfigForTest();
+    cfg.sckPin = -1;
+    cfg.misoPin = -1;
+    cfg.mosiPin = -1;
+    if (k == 0) cfg.sckPin = busPins[k];
+    if (k == 1) cfg.misoPin = busPins[k];
+    if (k == 2) cfg.mosiPin = busPins[k];
+    t.configs[0].csPin = busPins[k];
+
+    bno085::Manager mgr;
+    const bno085::Status st = mgr.begin(cfg, t.hals, t.configs, 1);
+    CHECK(st.code == bno085::Status::DuplicatePin);
+    CHECK(st.sensorId == 0);
+    CHECK(!mgr.active());
+  }
+
+  // The check covers INT/RST/WAKE too, not just CS.
+  ManagerTable t;
+  bno085::ManagerConfig cfg = managerConfigForTest();
+  cfg.sckPin = 12;
+  t.configs[0].intPin = 12;
+  bno085::Manager mgr;
+  CHECK(mgr.begin(cfg, t.hals, t.configs, 1).code ==
+        bno085::Status::DuplicatePin);
+}
+
+void testManagerRejectsInvalidConfig() {
+  ManagerTable t;
+  bno085::Manager mgr;
+  const bno085::ManagerConfig good = managerConfigForTest();
+
+  CHECK(mgr.begin(good, t.hals, t.configs, 0).code ==
+        bno085::Status::NoSensors);
+
+  bno085::IHal* many[static_cast<size_t>(bno085::kMaxSensors) + 1] = {};
+  CHECK(bno085::Manager::validate(
+            good, many, t.configs,
+            static_cast<uint8_t>(bno085::kMaxSensors + 1))
+            .code == bno085::Status::InvalidConfig);
+
+  CHECK(bno085::Manager::validate(good, nullptr, t.configs, 1).code ==
+        bno085::Status::InvalidConfig);
+  CHECK(bno085::Manager::validate(good, t.hals, nullptr, 1).code ==
+        bno085::Status::InvalidConfig);
+
+  bno085::IHal* nullHal[1] = {nullptr};
+  CHECK(bno085::Manager::validate(good, nullHal, t.configs, 1).code ==
+        bno085::Status::InvalidConfig);
+
+  bno085::SensorConfig c = t.configs[0];
+  c.csPin = -1;
+  CHECK(bno085::Manager::validate(good, t.hals, &c, 1).code ==
+        bno085::Status::InvalidConfig);
+  c = t.configs[0];
+  c.csPin = 49;
+  CHECK(bno085::Manager::validate(good, t.hals, &c, 1).code ==
+        bno085::Status::InvalidConfig);
+  c = t.configs[0];
+  c.intPin = 49;
+  CHECK(bno085::Manager::validate(good, t.hals, &c, 1).code ==
+        bno085::Status::InvalidConfig);
+  c = t.configs[0];
+  c.report = bno085::Report::GameRotationVector;
+  CHECK(bno085::Manager::validate(good, t.hals, &c, 1).code ==
+        bno085::Status::InvalidConfig);
+  c = t.configs[0];
+  c.intervalUs = bno085::kMinIntervalUs - 1;
+  CHECK(bno085::Manager::validate(good, t.hals, &c, 1).code ==
+        bno085::Status::InvalidConfig);
+  c = t.configs[0];
+  c.extraCount = 1;
+  CHECK(bno085::Manager::validate(good, t.hals, &c, 1).code ==
+        bno085::Status::InvalidConfig);
+
+  bno085::ManagerConfig bad = good;
+  bad.spiHz = 0;
+  CHECK(bno085::Manager::validate(bad, t.hals, t.configs, 1).code ==
+        bno085::Status::InvalidConfig);
+  bad = good;
+  bad.spiHz = bno085::kSpiMaxHz + 1;
+  CHECK(bno085::Manager::validate(bad, t.hals, t.configs, 1).code ==
+        bno085::Status::InvalidConfig);
+  bad = good;
+  bad.sckPin = 49;
+  CHECK(bno085::Manager::validate(bad, t.hals, t.configs, 1).code ==
+        bno085::Status::InvalidConfig);
+  bad = good;
+  bad.sckPin = 12;
+  bad.mosiPin = 12;
+  CHECK(bno085::Manager::validate(bad, t.hals, t.configs, 1).code ==
+        bno085::Status::DuplicatePin);
+
+  // Validation is pure: no HAL was opened.
+  CHECK(t.hal[0].beginCalls == 0);
+  CHECK(t.hal[1].beginCalls == 0);
+}
+
+void testManagerAssignsIndices() {
+  ManagerTable t;
+  bno085::Manager mgr;
+
+  CHECK(mgr.begin(managerConfigForTest(), t.hals, t.configs, 2).ok());
+  CHECK(mgr.sensor(0)->index() == 0);
+  CHECK(mgr.sensor(1)->index() == 1);
+  CHECK(mgr.config(0).csPin == 10);
+  CHECK(mgr.config(1).csPin == 7);
+
+  mgr.end();
+  CHECK(mgr.begin(managerConfigForTest(), t.hals, t.configs, 2).ok());
+  CHECK(mgr.sensor(0)->index() == 0);
+  CHECK(mgr.sensor(1)->index() == 1);
+}
+
+void testManagerCopiesConfiguration() {
+  test::MockHal hal0;
+  bno085::IHal* hals[1] = {&hal0};
+  bno085::Manager mgr;
+
+  {
+    bno085::ManagerConfig cfg = managerConfigForTest();
+    cfg.spiHz = 1000000;
+    bno085::SensorConfig sc(10, 9, 8);
+    sc.wakePin = 14;
+    CHECK(mgr.begin(cfg, hals, &sc, 1).ok());
+
+    // Caller-side objects may change or disappear after begin().
+    cfg.spiHz = 3000000;
+    sc.csPin = 4;
+    sc.wakePin = 5;
+  }
+
+  CHECK(mgr.managerConfig().spiHz == 1000000);
+  CHECK(mgr.config(0).csPin == 10);
+  CHECK(mgr.config(0).wakePin == 14);
+  CHECK(mgr.sensor(0)->config().csPin == 10);
+  CHECK(mgr.sensor(0)->config().wakePin == 14);
+}
+
+void testManagerInitializesMultipleSensors() {
+  ManagerTable t;
+  bno085::Manager mgr;
+  CHECK(mgr.begin(managerConfigForTest(), t.hals, t.configs, 2).ok());
+
+  driveManagedSensor(*mgr.sensor(0), t.hal[0]);
+  driveManagedSensor(*mgr.sensor(1), t.hal[1]);
+
+  CHECK(mgr.sensor(0)->state() == bno085::State::Streaming);
+  CHECK(mgr.sensor(1)->state() == bno085::State::Streaming);
+  CHECK(mgr.sensor(0)->diagnostics().grantedIntervalUs == 10000);
+  CHECK(mgr.sensor(1)->diagnostics().grantedIntervalUs == 10000);
+  CHECK(mgr.sensor(0)->diagnostics().reportsDecoded == 0);
+  CHECK(mgr.sensor(1)->diagnostics().reportsDecoded == 0);
+
+  t.hal[0].queuePacket(makePacket(
+      3, 0, makeRotationVector(1, 4096, 0, 0, 15872, 3, 0, 0)));
+  t.hal[1].queuePacket(makePacket(
+      3, 0, makeRotationVector(1, 0, 4096, 0, 15872, 3, 0, 0)));
+  mgr.sensor(0)->update();
+  mgr.sensor(1)->update();
+
+  bno085::Quaternion q0;
+  bno085::Quaternion q1;
+  CHECK(mgr.sensor(0)->latest(q0));
+  CHECK(mgr.sensor(1)->latest(q1));
+  CHECK(nearly(q0.x, 0.25f));
+  CHECK(nearly(q1.y, 0.25f));
+  CHECK(mgr.sensor(0)->diagnostics().reportsDecoded == 1);
+  CHECK(mgr.sensor(1)->diagnostics().reportsDecoded == 1);
+}
+
+void testManagerFirstSensorBeginFailure() {
+  ManagerTable t;
+  t.hal[0].beginResult =
+      bno085::Status{bno085::Status::BusUnavailable, 0};
+  bno085::Manager mgr;
+
+  const bno085::Status st =
+      mgr.begin(managerConfigForTest(), t.hals, t.configs, 2);
+
+  CHECK(!st.ok());
+  CHECK(st.code == bno085::Status::BusUnavailable);
+  CHECK(st.sensorId == 0);
+  CHECK(!mgr.active());
+  CHECK(mgr.count() == 0);
+  CHECK(mgr.sensor(0) == nullptr);
+  CHECK(mgr.sensor(1) == nullptr);
+  CHECK(t.hal[0].beginCalls == 1);
+  CHECK(t.hal[0].endCalls == 1);
+  CHECK(t.hal[1].beginCalls == 0);
+  CHECK(t.hal[1].endCalls == 0);
+}
+
+void testManagerLaterSensorBeginFailure() {
+  ManagerTable t;
+  t.hal[1].beginResult =
+      bno085::Status{bno085::Status::BusUnavailable, 0};
+  bno085::Manager mgr;
+
+  bno085::Status st =
+      mgr.begin(managerConfigForTest(), t.hals, t.configs, 2);
+
+  CHECK(st.code == bno085::Status::BusUnavailable);
+  CHECK(st.sensorId == 1);
+  CHECK(!mgr.active());
+  CHECK(mgr.count() == 0);
+  CHECK(mgr.sensor(0) == nullptr);
+  CHECK(mgr.sensor(1) == nullptr);
+  CHECK(t.hal[0].beginCalls == 1);
+  CHECK(t.hal[0].endCalls == 1);
+  CHECK(t.hal[1].beginCalls == 1);
+  CHECK(t.hal[1].endCalls == 1);
+
+  // A failed begin leaves a deterministic state: end() is safe and a retry is
+  // allowed once the fault is gone.
+  mgr.end();
+  CHECK(!mgr.active());
+
+  t.hal[1].beginResult = bno085::Status();
+  st = mgr.begin(managerConfigForTest(), t.hals, t.configs, 2);
+  CHECK(st.ok());
+  CHECK(mgr.active());
+  CHECK(mgr.count() == 2);
+  CHECK(t.hal[0].beginCalls == 2);
+  CHECK(t.hal[1].beginCalls == 2);
+  CHECK(mgr.sensor(0)->state() == bno085::State::Booting);
+  CHECK(mgr.sensor(1)->state() == bno085::State::Booting);
+}
+
+void testManagerDestructionAndReinit() {
+  ManagerTable t;
+  {
+    bno085::Manager mgr;
+    CHECK(mgr.begin(managerConfigForTest(), t.hals, t.configs, 2).ok());
+    CHECK(mgr.begin(managerConfigForTest(), t.hals, t.configs, 2).code ==
+          bno085::Status::AlreadyStarted);
+    CHECK(t.hal[0].beginCalls == 1);
+    CHECK(t.hal[1].beginCalls == 1);
+  }
+
+  // The destructor ends every started sensor.
+  CHECK(t.hal[0].endCalls == 1);
+  CHECK(t.hal[1].endCalls == 1);
+
+  bno085::Manager mgr;
+  CHECK(mgr.begin(managerConfigForTest(), t.hals, t.configs, 2).ok());
+  mgr.end();
+  CHECK(!mgr.active());
+  mgr.end();  // idempotent
+  CHECK(t.hal[0].endCalls == 2);
+  CHECK(t.hal[1].endCalls == 2);
+
+  CHECK(mgr.begin(managerConfigForTest(), t.hals, t.configs, 2).ok());
+  CHECK(mgr.count() == 2);
+}
+
 } // namespace
 
 int main() {
@@ -1511,6 +1925,21 @@ int main() {
       {"sensor_rejects_grv", testSensorRejectsUnsupportedReport},
       {"sensor_survives_malformed", testSensorSurvivesMalformedPacket},
       {"sensor_recover_backoff", testSensorRecoverBackoff},
+      {"manager_single_sensor", testManagerSingleSensor},
+      {"manager_two_sensors", testManagerTwoSensors},
+      {"manager_duplicate_cs", testManagerDuplicateCs},
+      {"manager_duplicate_int", testManagerDuplicateInt},
+      {"manager_duplicate_nrst", testManagerDuplicateNrst},
+      {"manager_duplicate_wake", testManagerDuplicateWake},
+      {"manager_cross_role_pin_reuse", testManagerCrossRolePinReuse},
+      {"manager_control_pin_on_bus_pin", testManagerRejectsControlPinOnBusPin},
+      {"manager_rejects_invalid_config", testManagerRejectsInvalidConfig},
+      {"manager_assigns_indices", testManagerAssignsIndices},
+      {"manager_copies_config", testManagerCopiesConfiguration},
+      {"manager_initializes_multiple", testManagerInitializesMultipleSensors},
+      {"manager_first_sensor_failure", testManagerFirstSensorBeginFailure},
+      {"manager_later_sensor_failure", testManagerLaterSensorBeginFailure},
+      {"manager_destruction_reinit", testManagerDestructionAndReinit},
   };
 
   std::printf("BNO085Multi host tests (%u cases)\n", static_cast<unsigned>(sizeof(tests) / sizeof(tests[0])));

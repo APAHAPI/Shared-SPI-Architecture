@@ -9,6 +9,7 @@ g++ -std=c++14 -Wall -Wextra -O2 -I src \
     test/native/test_main.cpp \
     src/BNO085Types.cpp \
     src/BNO085Sensor.cpp \
+    src/BNO085Manager.cpp \
     src/diag/Logger.cpp \
     src/output/BinaryEncoder.cpp \
     src/sh2/Sh2Client.cpp \

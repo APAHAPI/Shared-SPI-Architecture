@@ -3,8 +3,9 @@
 Phase 0 deliverable — interface design for review. These signatures are the contract
 the implementation is written against. The Phase 1 subset is implemented; see
 `PHASE1-NOTES.md` for exactly which parts, and §4.1 for the 16-bit frame sequence.
-The implemented `Sensor` API is the single-sensor form shown in §3; the `Manager`
-sketches below are Phase 2, except where marked implemented.
+The implemented `Sensor` API is unchanged. `Manager` is implemented at the M1
+level (ownership, configuration copies, pin validation, start/rollback); its
+scheduler, aggregation, diagnostics and output ownership remain Phase 2.
 
 Phase 1 recovery and output-loss semantics are specified in §2.4, §2.6 and §4.11.
 
@@ -295,68 +296,128 @@ class Sensor {
   void disable();
 };
 
+// Implemented M1 subset: ownership, validation, start/rollback.
 class Manager {
  public:
-  Status begin(const ManagerConfig& cfg, const SensorConfig* sensors, uint8_t count);
-  Status begin(const SensorConfig* sensors, uint8_t count);   // default config
-  void   update();           // call from loop(); non-blocking, bounded
+  Status begin(const ManagerConfig& cfg, IHal* const* hals,
+               const SensorConfig* sensors, uint8_t count);
+  Status begin(IHal* const* hals, const SensorConfig* sensors, uint8_t count);
   void   end();
 
-  uint8_t count() const { return count_; }
-  Sensor& sensor(uint8_t i);
-  const Sensor& sensor(uint8_t i) const;
+  bool    active() const;
+  uint8_t count() const;
+  Sensor* sensor(uint8_t i);                  // nullptr if i >= count()
+  const Sensor* sensor(uint8_t i) const;
 
-  // Aggregated stream (arrival order, sensor-tagged).
-  bool next(Record& out);
-  void onRecord(void (*cb)(void* user, const Record&), void* user = nullptr);
+  const SensorConfig& config(uint8_t i) const;
+  const ManagerConfig& managerConfig() const;
 
-  bool busy() const;                          // any sensor not Streaming
-  void setOutput(Stream* s);
-  void setOutputMode(OutputMode m);
-  const ManagerDiagnostics& diagnostics() const;
+  static Status validate(const ManagerConfig& cfg, IHal* const* hals,
+                         const SensorConfig* sensors, uint8_t count);
 };
 ```
 
-### 3.1 Usage contract
+### 3.1 Ownership and lifetime
 
-1. `begin()` validates, allocates, configures the bus and starts the init state
-   machines. It returns in bounded time; sensors reach `Streaming` asynchronously.
-2. `update()` must be called repeatedly (every `loop()`); a call takes at most
-   `serviceBudgetUs`. Calling it less often than every ~5 ms risks the device's 10 ms
-   host-response timeout at high rates.
-3. `update()` is **not** thread-safe with itself. It may run in one task while
-   `sensor(i).quaternion()` / `next()` are read from another **only** with the
-   application's own synchronisation, because those accessors touch the queue.
-   Recommended: call everything from one task.
-4. `latest()` is edge-triggered (consumes the "new" flag); `quaternion()` is not.
-5. `recover()` may be called from any state; it does not disturb other sensors unless
-   resets are physically shared.
+- The manager owns one `ManagerConfig` copy, one `SensorConfig` copy per slot,
+  and one `Sensor` per started sensor.
+- The application owns the `IHal` objects and the shared `SpiBusManager`. They
+  must outlive the manager; the manager never keeps pointers to the caller's
+  configuration arrays.
+- `Manager` is non-copyable. `end()` is idempotent and the destructor calls it.
+- `hals[i]` must be non-null and is used only to construct `Sensor i`; the
+  manager does not retain the array.
 
-### 3.2 Sketch shape
+### 3.2 Validation rules
+
+`begin()` (and the pure `validate()`) reject the whole table before opening any
+HAL:
+
+| Rule | Failure |
+|---|---|
+| `count` 1..`kMaxSensors` (20) | `NoSensors` / `InvalidConfig` |
+| `hals` / `sensors` null, or `hals[i]` null | `InvalidConfig` |
+| `spiHz` 1..`kSpiMaxHz` | `InvalidConfig` |
+| bus pins `-1` or 0..48, and distinct | `InvalidConfig` / `DuplicatePin` |
+| `csPin` 0..48; `intPin`/`resetPin`/`wakePin` `-1` or 0..48 | `InvalidConfig` |
+| any configured control pin reused across CS/INT/NRST/WAKE or across sensors | `DuplicatePin` |
+| a control pin equal to a configured bus pin | `DuplicatePin` |
+| `report != RotationVector`, invalid interval, `extraCount != 0` | `InvalidConfig` |
+
+`-1` optional pins may repeat (polled INT, software reset, no WAKE). Bus-pin
+collision checks require `sckPin`/`misoPin`/`mosiPin` to be set explicitly; with
+the default `-1` the HAL uses the core default and the manager cannot know it.
+`resetGroup` is accepted but not implemented; `allowGrvFallback` is accepted but
+inert.
+
+`Status::sensorId` is the first failing sensor for sensor-specific errors, or
+`0xFF` for table-wide errors.
+
+### 3.3 Initialization and rollback
+
+`begin()` validates, assigns indices `0..count-1` in array order, creates the
+`Sensor` objects, then starts them in order. If validation or any start fails:
+
+- every sensor already started is `end()`ed, and the failing sensor is `end()`ed
+  too (its HAL may have configured pins before failing);
+- all `Sensor` objects are destroyed;
+- `active()` is false and `count()` is 0, so `end()` is safe and `begin()` may be
+  retried once the fault is fixed.
+
+The returned code is a validation/allocation code (`InvalidConfig`,
+`DuplicatePin`, `NoSensors`, `NoMemory`) or the HAL's status for a start
+failure, with the failing index in `Status::sensorId`.
+
+Limitation: `IHal::end()` is the only cleanup the HAL contract offers. If a HAL
+fails after partially configuring pins, the manager cannot restore the previous
+pin state; it only guarantees that `end()` is called and no sensor is reported
+as active.
+
+### 3.4 Sketch shape (implemented subset)
 
 ```cpp
 #include <BNO085Multi.h>
 
+bno085::ManagerConfig cfg;
+bno085::SensorConfig sensors[2] = {{10, 9, 8}, {7, 6, 5}};
+bno085::SpiBusManager bus;
+bno085::Esp32SpiHal hal0(bus, &SPI, cfg, sensors[0]);
+bno085::Esp32SpiHal hal1(bus, &SPI, cfg, sensors[1]);
+bno085::IHal* hals[2] = {&hal0, &hal1};
 bno085::Manager imu;
-bno085::SensorConfig sensors[] = { {10, 9, 8}, {7, 6, 5}, {4, 3, -1} };
 
 void setup() {
   Serial.begin(115200);
-  bno085::ManagerConfig cfg;
-  cfg.spiHz  = 3000000;
-  cfg.output = &Serial;
-  auto st = imu.begin(cfg, sensors, 3);
+  cfg.spiHz = 1000000;
+  cfg.sckPin = 12; cfg.misoPin = 13; cfg.mosiPin = 11;  // enables collision checks
+  sensors[0].wakePin = 14;
+  sensors[1].wakePin = 4;
+
+  auto st = imu.begin(cfg, hals, sensors, 2);
   if (!st.ok()) {
     Serial.printf("begin failed: %s (sensor %u)\n", st.str(), st.sensorId);
   }
 }
 
 void loop() {
-  imu.update();
-  bno085::Record r;
-  while (imu.next(r)) { /* binary mode already wrote the frame */ }
+  for (uint8_t i = 0; i < imu.count(); ++i) imu.sensor(i)->update();
 }
 ```
+
+Declare the HALs before the manager so the manager is destroyed first. `Esp32SpiHal`
+stores pointers to the `ManagerConfig`/`SensorConfig` used to construct it and
+reads them on every transaction, so those objects must outlive the HAL and must
+not be mutated after `begin()`. Pass the same objects to the HAL constructors and
+to `Manager::begin()`; the manager's copies govern the `Sensor` state machine,
+not the HAL's pin/clock access.
+
+### 3.5 Planned, not implemented
+
+`Manager::update()` with a global budget/round-robin scheduler (M5),
+`next()`/`onRecord()` aggregation and manager diagnostics (M3), single-writer
+output with one frame sequence (M2), and hardened runtime `configure()` (M6)
+remain Phase 2 work. Until M2, keep binary output disabled for more than one
+sensor.
 
 ---
 

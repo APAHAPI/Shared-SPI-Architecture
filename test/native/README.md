@@ -45,6 +45,7 @@ is what the hardware bring-up checklist is for.
 | Sensor FSM | full boot → identify → configure → get-feature → streaming, boot timeout, unsupported report rejection, recovery from a malformed transfer, recovery backoff |
 | Sensor recovery | boot-timeout recovery success, bounded backoff sequence, attempt exhaustion → terminal `Failed`, no bus traffic in terminal state, manual recovery after terminal failure, rate limiting |
 | Sensor fault triggers | consecutive SPI transfer failures, report silence → `Degraded` → recovery, output sink full/unavailable counters, polling observation timestamp shared across one drain |
+| Manager (M1) | single/two-sensor start, deterministic indices, copied configs, duplicate CS/INT/NRST/WAKE, cross-role reuse, bus-pin collision, invalid pin/config rejection, first/later start-failure rollback, destruction and re-init |
 
 ## Running
 

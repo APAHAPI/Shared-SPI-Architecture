@@ -47,7 +47,7 @@ BNO085Multi/
 │   ├── BNO085Multi.h            umbrella public header (the only header users include)
 │   ├── BNO085Config.h           compile-time limits and defaults (constexpr only)
 │   ├── BNO085Types.h            public POD types: Quaternion, Record, Status, Error
-│   ├── BNO085Manager.h/.cpp     sensor table, scheduler, recovery orchestration
+│   ├── BNO085Manager.h/.cpp     sensor table, validation, ownership (scheduler planned)
 │   ├── BNO085Sensor.h/.cpp      per-device state machine and owned sub-objects
 │   ├── hal/
 │   │   ├── IHal.h               abstract SPI/CS/INT/reset/time interface
@@ -283,6 +283,24 @@ timestamp extrapolation are per device. A shared pending-request slot means a
 | `const` report-length table | Read-only. |
 | CRC table / scale constants | Read-only. |
 | Output sink | Single writer (the drain), sequential frames. |
+
+### 5.5 Manager ownership (M1, implemented)
+
+`bno085::Manager` is the multi-sensor owner introduced for Phase 2 M1. It owns
+one `ManagerConfig` copy, one `SensorConfig` per slot and one `Sensor` per
+started sensor. The application owns the `IHal` objects and the shared
+`SpiBusManager`; they must outlive the manager. The manager never stores
+pointers to the caller's configuration arrays, so those may be temporaries.
+
+`begin()` validates the whole table before opening any HAL, assigns indices
+`0..count-1` in array order, then starts each sensor. On failure it calls
+`end()` on the sensors already started (and on the failing one), destroys every
+`Sensor`, and leaves `active() == false`, `count() == 0`. `end()` is idempotent
+and the destructor calls it. A failed `begin()` can be retried.
+
+M1 does not include a scheduler or output ownership: per-sensor `update()` is
+called by the application, and the single-encoder output remains M5/M2. See
+`API.md` §3 for the validation rules and the cleanup limitation.
 
 ---
 

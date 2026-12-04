@@ -1386,3 +1386,280 @@ No source, test, example, document or report file was modified. No build artifac
 was added to the repository. Nothing was staged, committed, pushed, reset,
 checked out or discarded. No firmware was flashed and no serial port was opened.
 The only change is this appended `output.md` section.
+
+---
+
+## M1 Manager and Configuration Validator Implementation
+
+Implementation date: 2026-12-04. Starting HEAD: `6d81fbb` (`Update output.md`).
+Scope: Phase 2 M1 only. M2 (shared output/sequence/`Hello`), M3 (diagnostics),
+M4 (two-sensor example), M5 (scheduler) and M6 (runtime `configure()`) were not
+implemented.
+
+### 1. Scope and constraints
+
+The change adds a portable multi-sensor owner and a pure configuration validator.
+It does not create a bus, construct `Esp32SpiHal`, schedule `update()`, own an
+output stream, or change the single-sensor state machine. The application keeps
+ownership of the `IHal` objects (and therefore the shared `SpiBusManager`) and
+supplies them to `Manager::begin()`.
+
+The single-sensor path was treated as frozen: `Sensor`'s constructor and
+`begin()`/`end()`, `examples/01_SingleSensor`, `ShtpTransport`, `Sh2Client`,
+`Esp32SpiHal`, `BinaryEncoder` and the v1 frame layout were not edited.
+
+### 2. Files added and changed
+
+| File | Change |
+|---|---|
+| `src/BNO085Manager.h` | New. `Manager` declaration, ownership rules, validation and start/end API. |
+| `src/BNO085Manager.cpp` | New. Validation, owned configuration copies, `Sensor` allocation, ordered start, partial-start rollback, idempotent `end()`. |
+| `src/BNO085Multi.h` | Include `BNO085Manager.h` from the umbrella header. |
+| `test/native/mock_hal.h` | Add `beginResult`, `beginCalls`, `endCalls`; `clear()` resets them. |
+| `test/native/test_main.cpp` | Add the manager fixture, the managed-boot driver and 15 manager test functions (14 requested categories plus cross-role reuse). |
+| `test/native/build_msvc.bat` | Compile `src\BNO085Manager.cpp` in the host suite. |
+| `test/native/build_gcc.sh` | Compile `src/BNO085Manager.cpp` in the GCC host script. |
+| `build/analyze_msvc.bat` | Compile `src\BNO085Manager.cpp` for static analysis. This path is covered by `.gitignore` (`build/`), so the edit is local-only and is not a tracked repository change. |
+| `docs/API.md` | Replace the Phase 2 manager sketch in §3 with the implemented M1 subset: ownership, validation table, index assignment, rollback, sketch, and planned work. |
+| `docs/ARCHITECTURE.md` | Update the directory description and add §5.5 manager ownership/rollback. |
+| `README.md` | Update implemented/tested/compiled status and counts. |
+| `test/native/README.md` | Add the manager test category. |
+| `output.md` | This section. |
+
+### 3. Public API
+
+```cpp
+namespace bno085 {
+
+class Manager {
+ public:
+  Manager();
+  ~Manager();
+  Manager(const Manager&) = delete;
+  Manager& operator=(const Manager&) = delete;
+
+  Status begin(const ManagerConfig& managerConfig, IHal* const* hals,
+               const SensorConfig* sensorConfigs, uint8_t count);
+  Status begin(IHal* const* hals, const SensorConfig* sensorConfigs,
+               uint8_t count);
+  void end();
+
+  bool active() const;
+  uint8_t count() const;
+  Sensor* sensor(uint8_t index);
+  const Sensor* sensor(uint8_t index) const;
+  const SensorConfig& config(uint8_t index) const;
+  const ManagerConfig& managerConfig() const;
+
+  static Status validate(const ManagerConfig& managerConfig,
+                         IHal* const* hals,
+                         const SensorConfig* sensorConfigs, uint8_t count);
+};
+
+} // namespace bno085
+```
+
+`sensor(i)` returns `nullptr` when `i >= count()`. `validate()` has no side
+effects and opens no HAL, so a table can be checked before constructing any bus
+or HAL object.
+
+### 4. Ownership and lifetime
+
+The manager owns one `ManagerConfig` copy, one `SensorConfig` copy per slot, and
+one `Sensor` per started sensor. It never stores pointers to the caller's
+configuration arrays. The `Sensor` objects are created once in `begin()` with
+`new (std::nothrow)` and destroyed in `end()`/the destructor; there is no
+per-report heap allocation.
+
+The caller owns the `IHal` objects and the shared bus. They must outlive the
+manager. `hals[i]` is used only to construct `Sensor i`; the array itself is not
+retained. `Manager` is non-copyable. `end()` is idempotent, safe after a failed
+`begin()`, and called by the destructor.
+
+A deliberate consequence of portability: `Manager` does not construct
+`SpiBusManager` or `Esp32SpiHal`, because those are Arduino-only. The caller
+passes one already-constructed `IHal*` per sensor. This differs from the Phase 0
+sketch, which implied the manager would create the bus itself; it is documented
+in `API.md` §3.
+
+### 5. Configuration copying and index assignment
+
+`begin()` copies the `ManagerConfig` into `managerConfig_` and every
+`SensorConfig` into `configs_[i]` before constructing sensors. The `Sensor`
+objects also copy their configuration in `Sensor::begin()`, so no manager
+reference dangles after `end()`.
+
+Indices are assigned deterministically by array position: sensor `0` is
+`hals[0]`/`sensorConfigs[0]`, sensor `1` is `hals[1]`/`sensorConfigs[1]`, and so
+on through `count - 1`. `config(i)` exposes the manager-owned copy and remains
+valid until `end()` or destruction. `managerConfig()` retains the last
+successful configuration after `end()`.
+
+### 6. Validation rules
+
+Validation runs completely before any HAL is opened. `Status::sensorId` is the
+first failing sensor for sensor-specific errors, or `0xFF` for table-wide
+errors.
+
+| Condition | Result |
+|---|---|
+| `count == 0` | `NoSensors`, `sensorId = 0xFF` |
+| `count > kMaxSensors` (20) | `InvalidConfig`, `0xFF` |
+| `hals == nullptr` or `sensorConfigs == nullptr` | `InvalidConfig`, `0xFF` |
+| `hals[i] == nullptr` | `InvalidConfig`, `i` |
+| `spiHz == 0` or `spiHz > kSpiMaxHz` | `InvalidConfig`, `0xFF` |
+| bus pin not `-1` and not `0..48` | `InvalidConfig`, `0xFF` |
+| two configured bus pins equal | `DuplicatePin`, `0xFF` |
+| `csPin` not `0..48` | `InvalidConfig`, `i` |
+| `intPin`/`resetPin`/`wakePin` not `-1` and not `0..48` | `InvalidConfig`, `i` |
+| `report != Report::RotationVector` | `InvalidConfig`, `i` |
+| `!reportsValid()` (including `intervalUs < kMinIntervalUs`) | `InvalidConfig`, `i` |
+| `extraCount != 0` | `InvalidConfig`, `i` |
+| a configured control pin equals a configured bus pin | `DuplicatePin`, `i` |
+| a configured control pin is reused across sensors or across CS/INT/NRST/WAKE | `DuplicatePin`, `i` |
+
+`-1` optional pins are not entered into the used-pin set, so a polled INT
+(`-1`), software reset (`-1`) or unwired WAKE (`-1`) may repeat across sensors.
+Bus-pin collision checks only cover explicitly configured `sckPin`/`misoPin`/
+`mosiPin`; when they are `-1`, the core default is unknown to the portable
+manager. `resetGroup` is accepted but not implemented, and `allowGrvFallback` is
+accepted but inert.
+
+### 7. Partial initialization rollback
+
+`begin()` performs these steps in order:
+
+1. Reject a second `begin()` while active with `AlreadyStarted`.
+2. Validate the entire table; on failure return without opening a HAL.
+3. Copy the manager and sensor configurations.
+4. Allocate all `Sensor` objects with `new (std::nothrow)`.
+5. Start each sensor in index order.
+
+Failure handling:
+
+- Allocation failure at index `i`: every allocated `Sensor` is deleted, no HAL
+  has been started, `active()` stays false, `count()` is 0, and `NoMemory` is
+  returned with `sensorId = i`.
+- Start failure at index `i`: `end()` is called for sensors `0..i` (the already
+  started sensors and the failing sensor, whose HAL may have configured pins
+  before failing). Sensors `i+1..count-1` were never started, so they are only
+  deleted. Every `Sensor` is then destroyed, `active()` is false and `count()` is
+  0.
+- After either failure, `end()` is safe, the destructor is safe, and `begin()`
+  may be retried once the fault is removed.
+- No caller configuration reference is retained, so the caller's arrays may go
+  out of scope after `begin()` returns.
+
+Cleanup limitation: `IHal::end()` is the only cleanup the HAL contract offers.
+If a HAL fails after partially configuring pins, the manager cannot restore the
+previous pin state, reset the device, or guarantee the CS/WAKE levels. It
+guarantees that `end()` is called and that no sensor is reported as active. This
+is documented in `API.md` §3.3.
+
+### 8. Single-sensor compatibility
+
+- `Sensor`, `ShtpTransport`, `Sh2Client`, `Esp32SpiHal`, `BinaryEncoder`,
+  `OutputProtocol` and `examples/01_SingleSensor` were not edited.
+- The example does not instantiate `Manager`; its behavior and the continuous-CS
+  read path are unchanged.
+- The v1 frame layout is unchanged. No output-path code was modified, so the
+  single-sensor stream is byte-identical by construction. No new golden-frame
+  capture was run; the existing output tests still pass.
+- The ESP32-S3 example build is `327,274 B` flash and `24,640 B` static RAM,
+  identical to the Phase 2 review baseline. `BNO085Manager.cpp` is compiled into
+  the library build, but the example does not reference it.
+- Manager tests set `emitBinaryFrames = false` and `output = nullptr`; binary
+  output with more than one sensor remains unsafe until M2.
+
+### 9. Host tests added
+
+The manager fixture uses two mock HALs with distinct CS/INT/NRST/WAKE pins and a
+`ManagerConfig` with binary output disabled. The tests added are:
+
+| Test | Coverage |
+|---|---|
+| `manager_single_sensor` | one sensor starts, index 0, config copy, `end()` calls HAL `end()` once |
+| `manager_two_sensors` | two sensors start, indices 0/1, both HALs begun once |
+| `manager_duplicate_cs` | duplicate CS rejected, `sensorId = 1`, no HAL opened |
+| `manager_duplicate_int` | duplicate INT rejected |
+| `manager_duplicate_nrst` | duplicate NRST rejected |
+| `manager_duplicate_wake` | duplicate WAKE rejected |
+| `manager_cross_role_pin_reuse` | sensor 1's INT may not equal sensor 0's CS |
+| `manager_control_pin_on_bus_pin` | CS/INT/RST/WAKE may not equal SCK/MISO/MOSI |
+| `manager_rejects_invalid_config` | zero/too many sensors, null arrays, null HAL, pin range, report, interval, extra reports, SPI clock, duplicate bus pins; confirms validation is side-effect free |
+| `manager_assigns_indices` | indices are 0..count-1 in array order and survive re-init |
+| `manager_copies_config` | caller configs may change or disappear after `begin()`; manager and sensor keep the originals |
+| `manager_initializes_multiple` | both sensors boot to `Streaming` and decode their own quaternion independently |
+| `manager_first_sensor_failure` | sensor 0 HAL failure: no sensor active, sensor 0 ended, sensor 1 untouched |
+| `manager_later_sensor_failure` | sensor 1 HAL failure: sensor 0 and 1 ended, deterministic state, retry succeeds |
+| `manager_destruction_reinit` | destructor ends sensors, `begin()` while active is rejected, `end()` is idempotent, re-init works |
+
+This is 15 manager test functions: the 14 requested categories plus the
+cross-role pin-reuse case. Total host suite: **78 cases / 590 checks, 0
+failures** (previously 63 cases / 449 checks).
+
+### 10. Commands and results
+
+Executed from the repository root on Windows (MSVC 2022):
+
+| Command | Exit | Result |
+|---|---|---|
+| `cmd /c test\native\build_msvc.bat` | 0 | `78 cases`, `590 checks, 0 failures`, `RESULT: PASS` |
+| `cmd /c build\analyze_msvc.bat` | 0 | `BNO085Manager.cpp` analyzed; `Running Code Analysis for C/C++...`, `Generating Code...`, no diagnostics |
+| `arduino-cli compile --fqbn esp32:esp32:esp32s3 --library . --build-path build\m1-review --warnings all examples\01_SingleSensor` | 0 | `327274` bytes flash (24%), `24640` bytes static RAM (7%) |
+
+The manager object was produced at
+`build\m1-review\libraries\Shared SPI Architecture\BNO085Manager.cpp.o`.
+
+`test/native/build_gcc.sh` was **not executed**: this Windows host has neither
+`sh` nor `g++` on `PATH`. The MSVC script is the complete host suite. No physical
+hardware, flashing, serial port or logic-analyser work was performed. No
+executed command failed.
+
+### 11. Limitations and deliberate deviations
+
+- `Manager` does not own the bus or HAL objects; the caller supplies `IHal*` per
+  sensor. This is required to keep the manager host-compilable and to avoid
+  pulling Arduino-only `Esp32SpiHal`/`SpiBusManager` into the portable core.
+- There is no `Manager::update()`, round-robin scheduler, global budget,
+  aggregation, manager diagnostics, shared output/sequence/`Hello`, or runtime
+  `configure()`. Call `sensor(i)->update()` from the application loop.
+- Binary output with more than one sensor remains unsafe until M2: each `Sensor`
+  still owns its own encoder and sequence.
+- `extraCount != 0` is rejected rather than silently accepted, because the
+  sensor state machine does not implement optional reports.
+- `resetGroup` and `allowGrvFallback` are accepted by the type but not
+  implemented; they are documented as inert.
+- Pin validation uses the ESP32-S3 range `0..48`. A board with a smaller GPIO
+  range is expected to reject the pin in its HAL; the portable manager cannot
+  know the target.
+- `IHal::end()` cannot restore hardware state after a partial HAL `begin()`.
+- No new golden-frame capture was added; single-sensor byte identity rests on the
+  absence of changes to the output path and the existing passing output tests.
+- The GCC host script was not run (no `sh`/`g++` on this host), and no physical
+  two-sensor validation was performed.
+
+### 12. Git state and no-mutation confirmation
+
+At the end of the implementation the worktree contains only the intended files:
+
+```text
+ M README.md
+ M docs/API.md
+ M docs/ARCHITECTURE.md
+ M output.md
+ M src/BNO085Multi.h
+ M test/native/README.md
+ M test/native/build_gcc.sh
+ M test/native/build_msvc.bat
+ M test/native/mock_hal.h
+ M test/native/test_main.cpp
+?? src/BNO085Manager.cpp
+?? src/BNO085Manager.h
+```
+
+No file was staged, committed, pushed, reset, checked out, restored or
+discarded. No Git mutation command was run. Build outputs live under the
+ignored `build/` directory. `build/analyze_msvc.bat` is itself ignored by
+`.gitignore`; its manager-source line is a local tooling change and is not part
+of the tracked diff. No firmware was flashed and no serial port was opened.

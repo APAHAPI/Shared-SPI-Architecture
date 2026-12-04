@@ -8,6 +8,7 @@
 // the host tests possible.
 #include "BNO085Config.h"
 #include "BNO085Types.h"
+#include "BNO085Manager.h"
 #include "BNO085Sensor.h"
 #include "diag/Logger.h"
 #include "output/IOutputSink.h"

@@ -41,6 +41,11 @@ class MockHal : public bno085::IHal {
   uint32_t transferCalls = 0;
   uint32_t resets = 0;
 
+  // begin() result and call counters, used by the manager rollback tests.
+  bno085::Status beginResult;
+  uint32_t beginCalls = 0;
+  uint32_t endCalls = 0;
+
   // Bytes of queue.front() already clocked inside the current CS assertion.
   size_t partialPos = 0;
 
@@ -78,10 +83,19 @@ class MockHal : public bno085::IHal {
     bytesWhileCs = 0;
     maxBytesPerAssertion = 0;
     assertionBytes = 0;
+    beginResult = bno085::Status();
+    beginCalls = 0;
+    endCalls = 0;
   }
 
-  bno085::Status begin() override { return bno085::Status(); }
-  void end() override { endRead(); }
+  bno085::Status begin() override {
+    ++beginCalls;
+    return beginResult;
+  }
+  void end() override {
+    ++endCalls;
+    endRead();
+  }
 
   // One CS assertion covering one complete call.
   bool transfer(const uint8_t* tx, uint8_t* rx, size_t len) override {
