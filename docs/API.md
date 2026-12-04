@@ -4,8 +4,10 @@ Phase 0 deliverable — interface design for review. These signatures are the co
 the implementation is written against. The Phase 1 subset is implemented; see
 `PHASE1-NOTES.md` for exactly which parts, and §4.1 for the 16-bit frame sequence.
 The implemented `Sensor` API is unchanged. `Manager` is implemented at the M1
-level (ownership, configuration copies, pin validation, start/rollback); its
-scheduler, aggregation, diagnostics and output ownership remain Phase 2.
+level (ownership, configuration copies, pin validation, start/rollback). `Node`
+(M2) adds the per-node scheduler, node diagnostics and the single output writer;
+aggregation lanes (`next()`/`onRecord()`) remain future work, and the binary
+protocol already carries sensor identity so a PC side needs no extra layer.
 
 Phase 1 recovery and output-loss semantics are specified in §2.4, §2.6 and §4.11.
 
@@ -315,6 +317,27 @@ class Manager {
   static Status validate(const ManagerConfig& cfg, IHal* const* hals,
                          const SensorConfig* sensors, uint8_t count);
 };
+
+// Implemented M2: one owner per ESP32 node — scheduler + single output writer.
+class Node {
+ public:
+  Status begin(const ManagerConfig& cfg, IHal* const* hals,
+               const SensorConfig* sensors, uint8_t count);
+  Status begin(IHal* const* hals, const SensorConfig* sensors, uint8_t count);
+  void   update();                            // one bounded round-robin pass
+  void   end();
+
+  bool    active() const;
+  uint8_t count() const;
+  Sensor* sensor(uint8_t i);
+  const Sensor* sensor(uint8_t i) const;
+  const SensorConfig& config(uint8_t i) const;
+  const ManagerConfig& managerConfig() const;  // the caller's config
+
+  const NodeDiagnostics& diagnostics() const;
+  void   refreshDiagnostics();                // after direct sensor calls
+  Status recover(uint8_t i);                  // this sensor only
+};
 ```
 
 ### 3.1 Ownership and lifetime
@@ -411,13 +434,55 @@ not be mutated after `begin()`. Pass the same objects to the HAL constructors an
 to `Manager::begin()`; the manager's copies govern the `Sensor` state machine,
 not the HAL's pin/clock access.
 
-### 3.5 Planned, not implemented
+### 3.5 `Node` (M2) — scheduler, node diagnostics, one output writer
 
-`Manager::update()` with a global budget/round-robin scheduler (M5),
-`next()`/`onRecord()` aggregation and manager diagnostics (M3), single-writer
-output with one frame sequence (M2), and hardened runtime `configure()` (M6)
-remain Phase 2 work. Until M2, keep binary output disabled for more than one
-sensor.
+`Node` is the recommended entry point for more than one sensor. It validates the
+table through `Manager::validate`, starts every sensor, attaches its single
+`BinaryEncoder` to them and emits one `HELLO` carrying the real sensor count.
+
+```cpp
+bno085::Node node;
+if (!node.begin(cfg, hals, sensors, n).ok()) { /* status.sensorId */ }
+void loop() { node.update(); }
+```
+
+Validation added by `Node::begin` (on top of `Manager`'s):
+
+| Rule | Failure |
+|---|---|
+| `count` 1..`kMaxSensors` | `NoSensors` / `InvalidConfig` |
+| `serviceBudgetUs != 0` | `InvalidConfig` |
+| `hals[0] != nullptr` (it is the node clock) | `InvalidConfig` |
+
+Scheduling, as implemented: sensors are visited in rotation from a cursor; the pass
+stops once `serviceBudgetUs` has elapsed but always serves at least one sensor;
+`Sensor::update()` bounds each visit independently; skipped sensors are counted
+(`sensorsDeferred`, `lastPassDeferred`) and are first in the next pass; the cursor
+advances by sensors *visited*, so a failure cannot starve the rest. A sensor with
+H_INTN still asserted after its visit is counted (`stuckNow`, `stuckObservations`)
+and does not stop the others.
+
+Output semantics in node mode:
+
+- one frame sequence for the whole node, no per-sensor collisions;
+- one `HELLO`, sensor count = configured count;
+- `QUATERNION`/`SENSOR_STATUS`/`INIT_RESULT`/`ERROR` keep their v1 layout and carry
+  `sensorId`, so the existing receiver works unchanged;
+- per-sensor `Diagnostics::framesWritten/framesDropped` are **not** filled in node
+  mode (the encoder is shared); `NodeDiagnostics` owns those counters. This avoids
+  claiming every sensor wrote every frame.
+
+`Node::recover(i)` forwards to sensor `i` only. `Node::end()` is idempotent and the
+destructor calls it.
+
+### 3.6 Planned, not implemented
+
+`next()`/`onRecord()` aggregation lanes (M3) — the wire protocol already carries
+`sensorId`, so a receiver can demultiplex today. Runtime `configure()` remains
+restricted: it is refused while an SH-2 operation is in flight (`sh2_.busy()`), it is
+only accepted in `Streaming`, and it does **not** verify the interval the hub
+actually granted. Treat it as fire-and-forget configuration; the verified path is
+`begin()`. `resetGroup` and `allowGrvFallback` are still accepted but inert.
 
 ---
 

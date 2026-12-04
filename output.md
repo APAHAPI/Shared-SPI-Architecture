@@ -1663,3 +1663,562 @@ discarded. No Git mutation command was run. Build outputs live under the
 ignored `build/` directory. `build/analyze_msvc.bat` is itself ignored by
 `.gitignore`; its manager-source line is a local tooling change and is not part
 of the tracked diff. No firmware was flashed and no serial port was opened.
+---
+
+# Comprehensive Multi-Sensor Architecture Audit and Implementation
+
+Date: 2026-12-04. This section is appended; no earlier review section in this file was
+modified, reordered or deleted.
+
+## 1. HEAD at task start
+
+```
+$ git rev-parse HEAD
+f867b10508ad4ffacec2457f69ff482f1d45aed8
+
+$ git log --oneline -3
+f867b10 Add validated multi-sensor manager (M1)
+6d81fbb Update output.md
+5824dc3 Update output.md
+```
+
+Branch `main`.
+
+## 2. Initial Git working-tree state
+
+```
+$ git status --porcelain=v1
+(empty)
+```
+
+The tree was clean: **no pre-existing user modifications** were present, so nothing had
+to be preserved or worked around. No file was staged, committed, pushed, reset, checked
+out or restored at any point in this task.
+
+## 3. MDPI paper findings (read at source, not from the abstract)
+
+Fei et al., "Development of a Wearable Glove System with Multiple Sensors for Hand
+Kinematics Assessment", *Micromachines* **2021**, 12(4), 362.
+<https://www.mdpi.com/2072-666X/12/4/362>
+
+| Fact | Exact location | What it does and does not support |
+| --- | --- | --- |
+| Sensor is **MPU-9250** (InvenSense), described as a six-axis IMU (MPU6515) plus AK8963 magnetometer | §2.1 | Not a BNO085. Different protocol (no SHTP/SH-2), different fusion owner (MPU DMP) |
+| **12** nine-axis IMMU sensors | Abstract; §1; §5 | One MCU reading ~12 SPI IMUs is the relevant precedent |
+| Controller is an **Arduino Leonardo** | §2.1 | Not an ESP32-S3; no resource claim transfers |
+| Data received over an **SPI bus** | §2 | Confirms a shared SPI multi-IMU architecture is established |
+| Controller has **21 digital I/O**, 7 PWM, 6 analog | §2.1 | Selection/control line count, not bus bandwidth, was their binding constraint |
+| Sample rate **100 Hz** for all sensors | §2.1 | The rate used in this project; a reference point only |
+| Host link **wired UART or Bluetooth**; wired more efficient and reliable at high rates | §2.1 | Supports a wired per-node link |
+| 2nd-generation glove: **flexible PCB**, sensors soldered directly, 2 mm silicone coating | §2.2, Figure 5 | Interconnect reliability is solved in hardware |
+| "multi-sensor fusion … onboard motion fusion processor that comes with MPU-9250" | §2.1 | The paper *also* implements a host-side complementary filter (§3.2, Figure 7). For BNO085 the Rotation Vector is produced by the device, so this project performs no fusion on the MCU |
+
+Recorded inconsistencies (not reconciled):
+
+- §2.2: "**12** IMMU sensors are placed on hand phalanges **and one** IMMU sensor is
+  placed on the back of the hand", then "joint angles … estimated by the orientation of
+  **11** IMMU sensors".
+- §5: "all the **12** IMMU sensors will be mapped to the joints".
+- So the text supports 12, 13 or 11 depending on the sentence. This project does not
+  take a sensor count from the paper.
+
+What the paper does **not** establish, and this report does not claim:
+
+- It is not evidence that multiple BNO085s were ever tested.
+- It is not evidence that its software applies to BNO085.
+- The text does **not** state that an SPI multiplexer was used. Figure 2 is the only
+  place a selection topology could be shown; this audit did not extract a trustworthy
+  topology from the figure and does not infer one.
+- Its 100 Hz result does not guarantee 100 Hz for 16 BNO085s.
+
+Practical lessons carried into the design: shared SPI with independently selected
+devices is established; the MCU must select each device explicitly; acquisition,
+framing, host transmission and application processing are separate layers; a flexible
+PCB is the right answer to harness reliability; 100 Hz is a target, not a guarantee.
+
+## 4. Source comparison, with evidence labels
+
+Sources inspected at source level on 2026-12-04 (details and quotations in
+`docs/UPSTREAM-AUDIT.md` §8):
+
+| Implementation | Revision | Evidence |
+| --- | --- | --- |
+| This repository | `f867b10` + working tree | Source + host tests + one physical sensor (historical) |
+| Adafruit_BNO08x | `master`, fetched 2026-12-04 | Source inspection only |
+| M-ndak BNO085-ESP32-Library- | `4bdece89558fadc71c49e58086a024170f85ca54` | Source inspection only |
+| CEVA/Hillcrest SH-2 | referenced by both libraries; `sh2.c`/`sh2.h`/`shtp.h` read | Source inspection only. Authoritative source is CEVA's repository; no unofficial mirror was treated as authoritative |
+| MDPI paper | published version | Read in full, §2–§5 and figures cited above |
+
+Answers to the eight required questions:
+
+1. **Adafruit state that prevents instances:** yes — `spi_dev`, `_int_pin`,
+   `_reset_pin`, `i2c_dev`, `uart_dev`, `_sensor_value`, `_reset_occurred` are
+   file-scope; `spihal_read()` uses them while ignoring `self`; a second `begin_SPI()`
+   deletes the first transport. **Confirmed by source.**
+2. **Reusable from Adafruit:** protocol knowledge (4-byte header, bit-15 continuation,
+   1 MHz mode-3 baseline, clearing optional report flags). No code copied.
+   **Confirmed by source.**
+3. **M-ndak isolation:** partial. Pins/context are per instance (`BNO08xContext`,
+   `ctxFromHal`), but `sh2.c` keeps `static sh2_t _sh2[SH2_MAX_INSTANCES]` (3) with no
+   session handle; calls resolve through `getActiveInstance()` (first active slot) or
+   `sensorCallback == 0` heuristics. **Confirmed by source.**
+4. **Does it demonstrate multiple SPI devices?** It supports independent per-instance
+   CS over SPI or I²C, but no evidence of two concurrent SPI devices exists in the
+   repository, and its read uses **two separate CS assertions** for header and payload.
+   **Not demonstrated; CS regression visible in source.**
+5. **Any implementation proving >2 physical BNO085s concurrently?** No. Nothing
+   inspected (source, tests, logs) demonstrates more than one. No such claim is made
+   here.
+6. **What this code solves that upstream does not:** continuous-CS SHTP framing with a
+   regression test that fails on a split read; bounded, non-blocking per-sensor
+   recovery; one shared-bus mutex with CS released on every exit path; per-sensor SH-2
+   response matching (report id + command echo); a deterministic bounded scheduler; one
+   node-wide output sequence and one HELLO.
+7. **Rewrite or retain?** Retain the HAL, the continuous-CS SHTP transport and the
+   reset/WAKE handling — the audit found no reason to replace them, and the physical
+   evidence supports them. Only the missing node layer was added. A clean-room SH-2
+   remains justified because upstream is a singleton with unbounded operation loops.
+8. **Smallest safe architecture for 16:** one shared SPI bus with one lock; per-sensor
+   CS (or a mux channel selected inside the same HAL call); per-sensor SHTP + SH-2
+   context; per-sensor bounded state machine; one node scheduler; one node output
+   writer. That is now `Sensor` + `Manager` + `Node`.
+
+License: Adafruit (BSD) and M-ndak (MIT wrapper + Apache-2.0 CEVA files) were inspected
+only. **No upstream code was copied**, so no new attribution obligations arise.
+
+## 5. Architecture decision and reasons
+
+Decision: **keep every proven layer and add the two missing per-node owners.**
+
+| Layer | Decision | Reason (code evidence) |
+| --- | --- | --- |
+| ESP32 HAL / bus | Keep | `SpiBusManager` applies mode 3 before CS falls, holds one mutex, releases CS on every path; the one physical sensor path depends on it |
+| SHTP transport | Keep | Per-instance object, no globals; the continuous-CS contract has a regression test |
+| SH-2 client | Keep | Per-sensor object; pending request matched by report id + command sequence; no unbounded loop |
+| Sensor | Keep, extend | Already owns all per-device state; needed a hook so the node can own output |
+| Manager (M1) | Keep | Validation and rollback already correct and tested |
+| **Node (new)** | Add | No scheduler and no single output writer existed; each `Sensor` had its own sequence and HELLO |
+| Runtime `configure()` | Restrict | It could overwrite a pending SH-2 operation; now refused while `sh2_.busy()` |
+
+This is not a rewrite. The diff is 1 new node class, 1 example, ~50 lines of change in
+`Sensor`, and tests.
+
+## 6. Global/static state inventory (SH-2/SHTP) at HEAD
+
+Before this task, and still true:
+
+| Item | Where | Status |
+| --- | --- | --- |
+| No mutable file-scope state | all of `src/` | Verified: every layer is an object; only `constexpr`/`const` tables are static |
+| SHTP sequences, reassembly cursor, RX/TX buffers | `ShtpTransport` members | Per sensor |
+| SH-2 pending op, command seq, feature expectation, product ids, timestamp rebase | `Sh2Client` members | Per sensor |
+| Latest quaternion, init/recovery FSM, diagnostics | `Sensor` members | Per sensor |
+| Bus peripheral, settings, mutex, CS guard | `SpiBusManager` | One per bus (shared, as intended) |
+| Output frame sequence | `BinaryEncoder` | **Was per sensor — the defect fixed here.** Now per node in node mode |
+| `kLibraryVersion` | `BNO085Config.h` | `constexpr`, moved there from the umbrella header so portable code can use it |
+| Sh2Client callback routing | `Handlers{context}` thunks | Per sensor; no global "current sensor" |
+
+There is **no** global active-sensor pointer and **no** duplicate global SH-2 context
+behind the manager.
+
+## 7. Per-sensor isolation implemented
+
+Every sensor still owns: SHTP RX/TX sequence per channel, reassembly state,
+RX transfer (512 B), payload (320 B) and TX (64 B) buffers, SH-2 state/context, product
+and firmware info, enabled report configuration, feature-response expectation, report
+sequence state, decoded quaternion, error/recovery state, diagnostics and its index.
+
+Changed:
+
+- `Sensor::attachSharedEncoder(BinaryEncoder*)` routes frames through the node's
+  encoder and sets/clears `outputEnabled`; a shared attach suppresses the per-sensor
+  HELLO and does not reset the shared sequence.
+- `Sensor::interruptPending()` exposes "H_INTN still asserted after my bounded visit"
+  so the scheduler can count a stuck device without servicing it again.
+- `Sensor::mirrorOutputStats()` is a no-op in node mode, so per-sensor
+  `framesWritten/framesDropped` stay 0 instead of claiming node-wide totals.
+- `Sensor::configure()` refuses while an SH-2 operation is pending.
+
+Interleaving is tested: two sensors are driven in the same pass, reports are queued to
+both, and each `latest()` returns only its own values (see §12).
+
+## 8. Manager and scheduler design
+
+`Node` owns: `Manager` (validation, config copies, `Sensor` lifetime), one
+`BinaryEncoder`, one `ManagerConfig` copy, one cursor, one `NodeDiagnostics`.
+
+Initialization: validate the whole table, start sensors through `Manager` (which rolls
+back on failure and leaves `active() == false`), attach the shared encoder, emit exactly
+one HELLO with the configured count.
+
+Service loop (implemented, `src/BNO085Node.cpp`):
+
+```
+start = clock->timeUs(); served = 0; visited = 0
+for n in 0..count-1:
+    index = (cursor + n) % count
+    if served > 0 and timeUs() - start >= serviceBudgetUs: deferred = count - n; budgetHits++; break
+    visited++
+    if sensor(index) not terminal: sensor(index)->update(); served++
+    if sensor(index)->interruptPending(): stuckNow++
+cursor = (cursor + visited) % count
+```
+
+Guarantees: bounded per sensor (`maxTransfersPerVisit` + per-sensor budget) and per pass
+(node budget, at least one sensor always served); fair rotation independent of success;
+a stuck INT is counted and yields its slot; no unbounded drain; no SPI in an ISR
+(polling only).
+
+## 9. Bus / multiplexer assumptions and unresolved hardware
+
+Preserved from the known-good bench: SCK 12, MOSI 11, MISO 13, CS 10, INT 9, NRST 8,
+WAKE/PS0 14, SPI mode 3, MSB first, 1 MHz initial, PS1 HIGH at reset, PS0 host-driven,
+common 3.3 V and GND. Nothing was rewired.
+
+Software model, stated explicitly:
+
+- `IHal` performs one CS-asserted transaction and one continuous-CS read per SHTP
+  transfer. The transport requires the 4-byte header and the payload inside **one** CS
+  assertion; the mock enforces it and a split read loses the payload in the test.
+- Selection is per sensor through the HAL (`csPin` today). Validation requires unique
+  CS/INT/NRST/WAKE across the table and rejects control pins that collide with bus
+  pins.
+- If the final harness uses a mux, the channel select belongs inside the same HAL call
+  that asserts the mux channel, immediately before the CS assertion; `SensorConfig`
+  would carry a channel instead of (or in addition to) a CS pin. The `IHal` boundary
+  already permits this. **No mux part or topology is specified in the repository, so
+  none is invented here.**
+
+Still unresolved (hardware decisions, not software guesses):
+
+- mux part number, channel count and whether it fans out SCK/MOSI/MISO or only CS;
+- INT: per-sensor lines, a wired-OR with a way to identify the source, or polling;
+- WAKE/PS0 and NRST: individual, grouped, or shared with the documented reset-group
+  cost;
+- power distribution and ground return integrity for 16 boards on one node;
+- maximum bus length/stub count at 1 MHz and whether 3 MHz is reachable.
+
+One constraint worth recording: **16 fully independent CS + INT + NRST + WAKE signals
+is 64 GPIOs**, which an ESP32-S3 does not have. A 16-sensor node therefore requires
+either a mux/expander for selection, shared INT with per-sensor identification, shared
+NRST (recovery resets the group), or polling. This is a hardware decision that the
+software must be told; it is not hidden behind an abstraction.
+## 10. Output protocol design and compatibility
+
+The v1 frame is unchanged: `A5 5A | ver | type | len(2) | seq(2) | payload | CRC16`,
+CRC-16/CCITT-FALSE over `[2, 8+N)`, max frame 74 B.
+
+What changed is **who owns it**, not its bytes:
+
+- one `BinaryEncoder` per node, therefore one 16-bit frame sequence for the node;
+  sequence gaps now mean real loss, not a different sensor's counter;
+- exactly one `HELLO` per node carrying the real sensor count;
+- every record still carries `sensorId` (0..15), so the existing receiver
+  demultiplexes without a protocol change;
+- `INIT_RESULT`, `SENSOR_STATUS`, `ERROR` and `QUATERNION` layouts are untouched, so v1
+  single-sensor compatibility is preserved; a single-sensor node produces the same
+  frame bytes as the standalone `Sensor` path (same Hello/Init/quaternion order and the
+  same starting sequence);
+- no protocol version bump was required.
+
+Per-sensor timestamps are unchanged (`tMeasUs` device domain, `tHostUs` host
+observation time), which is what lets a receiver detect reordering independently per
+sensor in addition to the report sequence byte.
+
+Known output limit (measured arithmetic, not a guess): 16 sensors × 100 Hz × 34 B =
+54 400 B/s. At 115 200 baud (11 520 B/s) that link cannot carry it; frames are dropped
+atomically by the capacity check and counted in `NodeDiagnostics::framesDropped`. See
+`docs/RESOURCE-ANALYSIS.md` §9.3.
+
+## 11. Files added and changed
+
+Added:
+
+| File | Why |
+| --- | --- |
+| `src/BNO085Node.h` | Node-level owner: scheduler, node diagnostics, single output writer |
+| `src/BNO085Node.cpp` | Bounded round-robin pass, budget, HELLO, shared-encoder wiring, `recover(i)` |
+| `examples/02_MultiSensorNode/02_MultiSensorNode.ino` | 16-entry table driving `Node`; the ESP32 build proof for the node path |
+
+Changed:
+
+| File | Why |
+| --- | --- |
+| `src/BNO085Sensor.h` / `.cpp` | `attachSharedEncoder`, `interruptPending`, `out()`, HELLO suppression, output-counter ownership, `configure()` busy guard |
+| `src/BNO085Config.h` | `kLibraryVersion` moved here for portable use |
+| `src/BNO085Multi.h` | include the node, drop the moved constant |
+| `test/native/mock_hal.h` | optional deterministic clock advance per transaction |
+| `test/native/test_main.cpp` | 15 node tests (+598 lines) |
+| `test/native/build_gcc.sh`, `build_msvc.bat` | link `BNO085Node.cpp` |
+| `test/native/README.md` | node coverage, mock clock knob, corrected suite size |
+| `docs/ARCHITECTURE.md` | §0 four-node context + MDPI evidence, §5.6 node ownership, scheduler text |
+| `docs/API.md` | `Node` API, node validation, output ownership, restricted `configure()` |
+| `docs/UPSTREAM-AUDIT.md` | §8 re-check of Adafruit and full M-ndak source audit + 8 answers |
+| `docs/RESOURCE-ANALYSIS.md` | §9 measured sizes, 1/2/5/12/16 totals, bandwidth, link limit |
+| `README.md` | per-node 16-sensor framing, validation matrix, new example |
+| `output.md` | this report |
+
+`git diff --stat` for tracked files:
+
+```
+ README.md                  |  70 +++---
+ docs/API.md                |  81 +++++-
+ docs/ARCHITECTURE.md       | 124 +++++++++-
+ docs/RESOURCE-ANALYSIS.md  |  90 +++++++
+ docs/UPSTREAM-AUDIT.md     | 154 ++++++++++++
+ src/BNO085Config.h         |   4 +
+ src/BNO085Multi.h          |   5 +-
+ src/BNO085Sensor.cpp       |  52 ++--
+ src/BNO085Sensor.h         |  20 ++
+ test/native/README.md      |  12 +-
+ test/native/build_gcc.sh   |   1 +
+ test/native/build_msvc.bat |   1 +
+ test/native/mock_hal.h     |   8 +
+ test/native/test_main.cpp  | 598 ++++++++++++++++++++++++++++++++++++++++++++-
+ 14 files changed, 1156 insertions(+), 64 deletions(-)
+```
+
+The complete unified diff is in the working tree, untouched and unstaged; reproduce it
+with `git diff` and `git status` (untracked files are the three additions above). The
+source diff for existing library files is reproduced in §13.1.
+
+## 12. Tests added and exact coverage
+
+15 new cases (78 → 93), +466 checks (590 → 1056):
+
+| Case | What it proves |
+| --- | --- |
+| `node_single_sensor_output` | one HELLO, sensorCount = 1, sequence starts at 0, HELLO + INIT_RESULT only |
+| `node_single_sensor_frame` | v1 34-byte quaternion frame, sensor id, device report seq, per-sensor counters not claimed |
+| `node_two_sensors_interleaved` | independent values and decoded counts, correct `sensorId` per frame, +1 global sequence, no cross-delivery, no sequence gaps |
+| `node_scaling_deterministic` | 1, 2, 5, 12, 16 sensors: each served exactly once per pass, `lastPassServed == n`, every sensor id present exactly once, no per-sensor HELLO, collision-free sequence, clean `end()` |
+| `node_fairness_under_budget` | one flooding sensor cannot starve the others; `budgetHits`/`sensorsDeferred` > 0; no protocol errors from deferral |
+| `node_stuck_interrupt_bounded` | INT still asserted is counted; the other sensor is still served; repeated passes make progress |
+| `node_failed_sensor_isolation` | 3 malformed transfers put only that sensor into recovery; the other keeps streaming and decoding with no error |
+| `node_feature_responses_no_cross` | a feature response completes only the sensor it arrived on; granted intervals stay separate |
+| `node_absent_sensor` | a silent device times out into recovery while the other streams |
+| `node_transport_recovery_isolated` | bus failure -> that sensor recovers; sibling has zero SPI errors; recovery succeeds after the fault clears |
+| `node_oversize_isolation` | a 604-byte transfer is drained on one sensor; the other decodes; the affected sensor still decodes afterwards |
+| `node_single_writer` | 10 rounds × 3 sensors: exactly 30 frames, no HELLO, per-sensor counts 10/10/10, strictly +1 sequence |
+| `node_recover_one_sensor` | `recover(1)` writes only to sensor 1; sensor 0 untouched; bad index rejected |
+| `node_validation_restart` | count 0/17, zero budget, duplicate CS rejected before any HAL; restart and idempotent `end()` |
+| `node_output_disabled` | no sink -> output disabled everywhere, zero frames written or suppressed |
+
+Existing tests were neither weakened nor removed. The transport regression
+(`shtp_split_read_loses_payload`, `shtp_header_payload_same_cs`,
+`shtp_single_cs_per_packet`, `shtp_mid_transfer_failure_releases_cs`, oversize drain)
+still passes unchanged.
+
+Not covered by tests: physical timing, real BNO085 responses under multi-device load,
+mux behaviour, INT aggregation.
+
+## 13. Commands, exit codes and outputs
+
+### 13.1 Source diff (existing library files)
+
+```diff
+ src/BNO085Sensor.h  |  +20  attachSharedEncoder, interruptPending, out(), sharedEncoder_
+ src/BNO085Sensor.cpp|  +52  out() routing, HELLO suppression, counter ownership, busy guard
+ src/BNO085Config.h  |   +4  kLibraryVersion
+ src/BNO085Multi.h   |   +1/-3 include node, constant moved
+```
+
+Full text of the diff was produced with `git --no-pager diff -- src/` and matches the
+working tree; the new `src/BNO085Node.h` and `src/BNO085Node.cpp` are untracked and
+complete in place.
+
+### 13.2 Full host test suite
+
+```
+$ cmd.exe /c "test\native\build_msvc.bat"
+test_main.cpp
+BNO085Types.cpp
+BNO085Sensor.cpp
+BNO085Manager.cpp
+BNO085Node.cpp
+Logger.cpp
+BinaryEncoder.cpp
+Sh2Client.cpp
+Sh2Codes.cpp
+Sh2Reports.cpp
+ShtpTransport.cpp
+Crc16.cpp
+Generating Code...
+BNO085Multi host tests (93 cases)
+[... 93 [test] lines ...]
+1056 checks, 0 failures
+RESULT: PASS
+exit code: 0
+```
+
+(The `'vswhere.exe' is not recognized` line is a harmless MSVC environment probe
+message, present in earlier runs too.)
+
+### 13.3 Static analysis
+
+```
+$ cmd.exe /c "build\analyze_msvc.bat"
+cl /nologo /EHsc /std:c++14 /W4 /analyze /I src /Fobuild\analyze\ /c ...
+Running Code Analysis for C/C++...
+Generating Code...
+exit code: 0
+```
+
+No warnings, no errors. (`build/analyze_msvc.bat` is a local, gitignored tooling file;
+it now lists `BNO085Node.cpp`.)
+
+### 13.4 ESP32-S3 build, single-sensor example
+
+```
+$ ./.tools/arduino-cli.exe --config-file .tools/arduino-cli.yaml compile \
+    --fqbn esp32:esp32:esp32s3 --warnings all --libraries build/libs examples/01_SingleSensor
+Sketch uses 327418 bytes (24%) of program storage space. Maximum is 1310720 bytes.
+Global variables use 24648 bytes (7%) of dynamic memory, leaving 303032 bytes for local variables. Maximum is 327680 bytes.
+exit code: 0
+```
+
+(Baseline before this task: 327 274 B flash / 24 640 B RAM.)
+
+### 13.5 ESP32-S3 build, 16-sensor node example
+
+```
+$ ./.tools/arduino-cli.exe --config-file .tools/arduino-cli.yaml compile \
+    --fqbn esp32:esp32:esp32s3 --warnings all --libraries build/libs examples/02_MultiSensorNode
+Sketch uses 329310 bytes (25%) of program storage space. Maximum is 1310720 bytes.
+Global variables use 25128 bytes (7%) of dynamic memory, leaving 302552 bytes for local variables. Maximum is 327680 bytes.
+exit code: 0
+```
+
+`build/libs/BNO085Multi` is a gitignored staging copy of `src/` plus
+`library.properties`, because the sketch repository folder name is not `BNO085Multi` and
+Arduino derives the library name from the folder. Nothing outside the project was
+installed or modified.
+
+### 13.6 Object sizes (target toolchain, compile-time probe)
+
+```
+Sensor 1668, ShtpTransport 1020, Sh2Client 116, BinaryEncoder 112, Logger 12,
+Esp32SpiHal 44, SpiBusManager 612, Node 1348, Manager 1108,
+NodeDiagnostics 56, Diagnostics 176, ManagerConfig 64, SensorConfig 48,
+Quaternion 44, Record 76, BNO085_RX_TRANSFER_BYTES 512, BNO085_RX_PAYLOAD_BYTES 320
+```
+
+Method: a throwaway sketch under `build/` (gitignored, deleted afterwards) with
+`template <int N> struct SizeProbe;` instantiated on each `sizeof`; the compiler's
+"incomplete type" diagnostic prints the value. No hardware or execution involved.
+
+### 13.7 Not run
+
+- `sh test/native/build_gcc.sh`: no `g++` on this host (unchanged from before). The MSVC
+  build is the host test that ran.
+- Any flashing, serial monitor or COM11 access: **not authorized for this task**, and
+  none was attempted.
+
+## 14. Resource estimates for 1, 2, 5, 12 and 16 sensors
+
+Measured sizes from §13.6; static = `Node` + `SpiBusManager`; heap = `Sensor` +
+`Esp32SpiHal` per sensor (1712 B).
+
+| Sensors | Per-sensor buffers (RX/TX) | Heap | Static | Total | ESP32-S3 SRAM |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 896 B | 1712 B | 1960 B | 3.7 kB | 1.1 % of 320 kB |
+| 2 | 1.8 kB | 3.4 kB | 1960 B | 5.4 kB | 1.6 % |
+| 5 | 4.5 kB | 8.6 kB | 1960 B | 10.5 kB | 3.2 % |
+| 12 | 10.8 kB | 20.5 kB | 1960 B | 22.5 kB | 6.9 % |
+| 16 | 14.3 kB | 27.4 kB | 1960 B | 29.4 kB | 9.0 % |
+
+Flash: library code is ~2 kB above the single-sensor baseline when the node is used
+(329 310 vs 327 418 B for the whole sketch). CPU per report: one CS assertion, one
+4-byte header parse, one 14-byte decode, one 34-byte frame build. CPU per sensor per
+pass: bounded by `maxTransfersPerVisit` and the sensor budget; per pass: bounded by
+`serviceBudgetUs` with at least one sensor served.
+
+Bandwidth at 16 × 100 Hz: 28.8 kB/s SPI payload (~23 % of 1 MHz, ~7.7 % of 3 MHz);
+54.4 kB/s host frames, which needs ≥ 921 600 baud or a faster link.
+
+These totals are **measured object sizes with calculated traffic**. They are not
+evidence that 16 devices work; see §16.
+
+## 15. Physical one-sensor test results
+
+**None newly executed.** This task did not flash firmware, open COM11 or touch the
+harness. The historical Stage 2 result (2026-11-27, HEAD `fe284f3`) stands as recorded in
+`hardware_test_report.md` and is **not** presented as a new result: 276 B channel-0
+advertisement read in one CS assertion, reset-complete received, boot 93.9 ms, zero
+oversize/badFrag/seqGaps, zero bus errors.
+
+The `Node` path itself has never run on hardware, not even with one sensor. That is the
+first thing the next authorized bench session must do.
+
+## 16. Multi-sensor physical validation: NOT performed
+
+No second BNO085 exists on this bench. Nothing in this task demonstrates that two,
+five, twelve or sixteen physical sensors work. Every multi-sensor result here is a
+**host test with mock HALs**; the mock models CS framing, INT levels, per-device
+sequence numbers and faults, but not analog signal integrity, real boot timing, bus
+loading, INT latency or power.
+
+**A successful software implementation is not proven 16-sensor hardware operation.**
+
+## 17. Remaining risks and blockers
+
+| Risk | Status |
+| --- | --- |
+| No multi-sensor physical evidence | Open. The dominant risk; everything else is secondary until a second sensor is attached |
+| Unknown mux/int/reset/power topology | Open hardware decision; software boundary is explicit (`IHal` + `SensorConfig`) |
+| Host link at 115 200 baud cannot carry 16 × 100 Hz | Known, quantified; raises to ≥ 921 600 baud or counted loss |
+| 16 independent CS+INT+NRST+WAKE = 64 GPIOs | Impossible on one S3; needs a selection/aggregation decision |
+| Runtime `configure()` is fire-and-forget | Restricted and documented; not verified against the granted interval |
+| `main()`-loop polling: `tHostUs` lags the physical edge | Unchanged, documented; an ISR is a future option |
+| Optional reports (`extraCount`) | Rejected, not implemented |
+| Test-only mock timing | Cannot predict physical latency or jitter |
+| Product ID / streaming on the current tree | Historically reached only on the pre-M1 tree; needs a fresh run |
+
+## 18. Exact next hardware experiment
+
+When a second BNO085 is available (same wiring as sensor 0, second CS/INT/NRST/WAKE),
+authorized, in this order:
+
+1. Compile and flash `examples/02_MultiSensorNode` with `NODE_SENSOR_COUNT = 2` and the
+   real second-sensor pins; capture the full serial log.
+2. Confirm two distinct product IDs are reported (`s0`/`s1` INIT_RESULT frames) and that
+   each reaches `Streaming`.
+3. Rotate sensor 0 only; confirm only sensor 0's quaternion changes (the `d` command
+   prints per-sensor reports) and that sensor 1's `reportsDecoded` keeps increasing.
+4. Scope/logic-analyser: exactly one CS low at a time, one CS assertion per SHTP
+   transfer, header and payload inside it.
+5. Unplug sensor 1 while streaming; confirm sensor 0 keeps streaming, sensor 1 enters
+   recovery and does not reset sensor 0 (independent NRST).
+6. Cold-boot 30 times; require both sensors streaming each time.
+7. Soak 30 minutes at 100 Hz; require zero `sequenceGaps`, zero `spiErrors`, and
+   `framesDropped` explained only by link capacity.
+8. Only then attempt a mux-based 4-sensor step, then 8, then 16 — recording the actual
+   bus clock that survives the harness.
+
+## 19. Final Git working-tree state
+
+```
+$ git status --porcelain=v1
+ M README.md
+ M docs/API.md
+ M docs/ARCHITECTURE.md
+ M docs/RESOURCE-ANALYSIS.md
+ M docs/UPSTREAM-AUDIT.md
+ M output.md
+ M src/BNO085Config.h
+ M src/BNO085Multi.h
+ M src/BNO085Sensor.cpp
+ M src/BNO085Sensor.h
+ M test/native/README.md
+ M test/native/build_gcc.sh
+ M test/native/build_msvc.bat
+ M test/native/mock_hal.h
+ M test/native/test_main.cpp
+?? examples/02_MultiSensorNode/
+?? src/BNO085Node.cpp
+?? src/BNO085Node.h
+```
+
+No file was staged, committed, pushed, reset, checked out or restored. No wiring was
+changed, no part was ordered, no firmware was flashed, no serial port was opened.
+`build/` (logs, the library staging copy, the size probe that was deleted) is gitignored.

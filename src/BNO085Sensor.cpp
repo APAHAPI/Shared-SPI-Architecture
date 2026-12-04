@@ -15,8 +15,9 @@ constexpr uint32_t kSilenceFactor = 5;  // 2.5 intervals expressed as 5/2
 } // namespace
 
 Sensor::Sensor(IHal& hal)
-    : hal_(hal), log_(), shtp_(), sh2_(), encoder_(), output_(nullptr),
-      manager_(), cfg_(), diag_(), latest_(), newData_(false), started_(false),
+    : hal_(hal), log_(), shtp_(), sh2_(), encoder_(), sharedEncoder_(nullptr),
+      output_(nullptr), manager_(), cfg_(), diag_(), latest_(), newData_(false),
+      started_(false),
       state_(State::Unconfigured), stage_(StageIdle), index_(0),
       stageDeadlineUs_(0), nextAttemptUs_(0), bootEpochBaseline_(0),
       setFeatureSent_(false), intPending_(false),
@@ -113,7 +114,9 @@ Status Sensor::begin(const ManagerConfig& managerConfig,
   diag_.lastRecoveryReason = ErrorCode::None;
   diag_.lastRecoveryUs = 0;
   encoder_.reset();
-  if (outputEnabled_) {
+  // A node owns the single HELLO for the whole table; a shared encoder must not
+  // be reset here because its sequence covers every sensor.
+  if (outputEnabled_ && sharedEncoder_ == nullptr) {
     observeOutput(encoder_.writeHello(1, 0x0001, hal_.timeUs()), "hello");
   }
   if (log_.enabled(LogLevel::Info, LogInit)) {
@@ -416,10 +419,10 @@ void Sensor::enterStreaming() {
   lastStatusUs_ = lastReportUs_;
 
   if (outputEnabled_) {
-    observeOutput(encoder_.writeInitResult(index_, 0,
-                                           static_cast<uint8_t>(StageStream),
-                                           sh2_.productInfo(),
-                                           diag_.grantedIntervalUs),
+    observeOutput(out().writeInitResult(index_, 0,
+                                        static_cast<uint8_t>(StageStream),
+                                        sh2_.productInfo(),
+                                        diag_.grantedIntervalUs),
                   "init-result");
   }
   if (log_.enabled(LogLevel::Info, LogInit)) {
@@ -445,8 +448,8 @@ void Sensor::checkSilence(uint32_t nowUs) {
     setError(ErrorCode::NoReports, "silence");
     silenceSinceUs_ = nowUs;
     if (outputEnabled_) {
-      observeOutput(encoder_.writeError(index_, ErrorCode::NoReports,
-                                        static_cast<uint8_t>(stage_), nowUs),
+      observeOutput(out().writeError(index_, ErrorCode::NoReports,
+                                     static_cast<uint8_t>(stage_), nowUs),
                     "silence");
     }
     if (log_.enabled(LogLevel::Warn, LogData)) {
@@ -471,7 +474,7 @@ void Sensor::emitStatusIfDue(uint32_t nowUs) {
   if (static_cast<uint32_t>(nowUs - lastStatusUs_) < interval) return;
   lastStatusUs_ = nowUs;
   if (outputEnabled_) {
-    observeOutput(encoder_.writeStatus(index_, diag_), "status");
+    observeOutput(out().writeStatus(index_, diag_), "status");
   }
 }
 
@@ -520,6 +523,10 @@ bool Sensor::configure(Report report, uint32_t intervalUs) {
   if (stage_ != StageStream) return false;
   if (report != Report::RotationVector) return false;  // Phase 1 baseline
   if (intervalUs < kMinIntervalUs) return false;
+  // One SH-2 operation in flight per device: a second Set Feature would
+  // overwrite the pending request's expectation and could be completed by the
+  // first command's response. Refuse instead of corrupting the exchange.
+  if (sh2_.busy()) return false;
 
   const bool sent =
       sh2_.setFeature(static_cast<uint8_t>(report), intervalUs, hal_.timeUs());
@@ -531,6 +538,16 @@ bool Sensor::configure(Report report, uint32_t intervalUs) {
     }
   }
   return sent;
+}
+
+void Sensor::attachSharedEncoder(BinaryEncoder* encoder) {
+  sharedEncoder_ = encoder;
+  outputEnabled_ = (encoder != nullptr);
+  diag_.outputEnabled = outputEnabled_;
+}
+
+BinaryEncoder& Sensor::out() {
+  return (sharedEncoder_ != nullptr) ? *sharedEncoder_ : encoder_;
 }
 
 void Sensor::disable() {
@@ -563,7 +580,7 @@ void Sensor::onQuaternion(const Quaternion& q) {
   }
 
   if (outputEnabled_) {
-    observeOutput(encoder_.writeQuaternion(index_, q), "quaternion");
+    observeOutput(out().writeQuaternion(index_, q), "quaternion");
   }
 }
 
@@ -613,6 +630,11 @@ void Sensor::mirrorStats() {
 }
 
 void Sensor::mirrorOutputStats() {
+  // In node mode the encoder is shared, so its counters are node-wide and
+  // belong to NodeDiagnostics. Copying them into every sensor's Diagnostics
+  // would claim each sensor wrote every frame.
+  if (sharedEncoder_ != nullptr) return;
+
   const BinaryEncoder::OutputStats& o = encoder_.outputStats();
   diag_.framesWritten = o.written;
   diag_.framesSuppressed = o.suppressed;
@@ -731,14 +753,14 @@ void Sensor::enterTerminalFailed(ErrorCode code) {
   diag_.lastRecoveryUs = hal_.timeUs();
 
   if (outputEnabled_) {
-    observeOutput(encoder_.writeInitResult(
+    observeOutput(out().writeInitResult(
                       index_, static_cast<uint8_t>(code),
                       static_cast<uint8_t>(stage_), sh2_.productInfo(),
                       diag_.grantedIntervalUs),
                   "init-result");
-    observeOutput(encoder_.writeError(index_, code,
-                                      static_cast<uint8_t>(stage_),
-                                      hal_.timeUs()),
+    observeOutput(out().writeError(index_, code,
+                                   static_cast<uint8_t>(stage_),
+                                   hal_.timeUs()),
                   "error");
   }
 

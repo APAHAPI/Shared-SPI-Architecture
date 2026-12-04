@@ -16,6 +16,7 @@ cl /nologo /EHsc /std:c++14 /W4 /WX- /I src "/Fobuild\\" ^
    src\BNO085Types.cpp ^
    src\BNO085Sensor.cpp ^
    src\BNO085Manager.cpp ^
+   src\BNO085Node.cpp ^
    src\diag\Logger.cpp ^
    src\output\BinaryEncoder.cpp ^
    src\sh2\Sh2Client.cpp ^

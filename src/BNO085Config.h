@@ -50,6 +50,10 @@ constexpr uint16_t kRxPayloadBytes     = BNO085_RX_PAYLOAD_BYTES;
 constexpr uint16_t kTxTransferBytes    = BNO085_TX_TRANSFER_BYTES;
 constexpr uint8_t kMaxExtraReports     = BNO085_MAX_EXTRA_REPORTS;
 
+// Library version reported in HELLO (major << 8 | minor). Lives here so the
+// portable core and the node-level writer agree without an Arduino header.
+constexpr uint16_t kLibraryVersion    = 0x0001;  // 0.1
+
 constexpr uint32_t kDefaultIntervalUs  = 10000;   // 100 Hz
 constexpr uint32_t kMinIntervalUs      = 1000;    // 1 kHz upper bound guard
 constexpr uint32_t kSpiMaxHz           = 3000000; // BNO08X datasheet maximum

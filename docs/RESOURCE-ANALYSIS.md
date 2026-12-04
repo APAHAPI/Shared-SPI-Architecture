@@ -244,3 +244,93 @@ default (20 × 34 B/s ≈ 680 B/s, negligible). Set `statusIntervalMs = 0` to di
 | USB CDC sustained throughput with the actual PC host | Frame drops look like lost sensors | Phase 3 |
 | Flash-cache stalls during SPI | Cause latency spikes | Phase 5 |
 | Actual `sizeof()` of every struct | Design targets above are layout estimates | Phase 1: build-time static_assert report |
+
+---
+
+## 9. Node-level footprint (M2, measured on the target toolchain)
+
+Unlike §§1–8, these numbers are **measured**, not calculated. They came from compiling
+the library with `esp32:esp32:esp32s3` (core 3.3.12, `-Os`) and forcing the compiler to
+print each `sizeof` through an incomplete-template error, so they are 32-bit Xtensa
+values and include padding and vtables. Method: a throwaway sketch in `build/`
+(gitignored) with `template <int N> struct SizeProbe; SizeProbe<sizeof(T)> p;`; the
+diagnostic prints the value. No hardware and no execution involved.
+
+| Object | Cardinality | Bytes (xtensa, 32-bit) |
+| --- | --- | --- |
+| `Sensor` | one per sensor (heap) | 1668 |
+| ↳ `ShtpTransport` (inside `Sensor`) | per sensor | 1020 |
+| ↳ `Sh2Client` | per sensor | 116 |
+| ↳ `BinaryEncoder` | per sensor, unused in node mode | 112 |
+| ↳ `Logger` | per sensor | 12 |
+| `Esp32SpiHal` | one per sensor (caller-owned) | 44 |
+| `SpiBusManager` | one per bus (caller-owned) | 612 |
+| `Node` | one per node | 1348 |
+| ↳ `Manager` (inside `Node`) | one per node | 1108 |
+| `NodeDiagnostics` | one per node | 56 |
+| `Diagnostics` | per sensor | 176 |
+| `ManagerConfig` / `SensorConfig` | per node / per sensor | 64 / 48 |
+| `Quaternion` | per report | 44 |
+
+Per-sensor buffers dominate: `ShtpTransport` holds 512 B transfer + 320 B payload +
+64 B TX = **896 B per sensor**, and it is inside `Sensor`. `Node`'s 1108 B of `Manager`
+is mostly `SensorConfig configs_[20]` (960 B) plus the pointer table.
+
+### 9.1 Totals
+
+Static = `Node` + `SpiBusManager`. Heap = per-sensor `Sensor` + `Esp32SpiHal`
+(1712 B each). The example's 16-entry `hals[]` pointer table adds 64 B of static RAM.
+
+| Sensors | Static RAM | Heap for sensors | Total | Static RAM % of 320 KB |
+| --- | --- | --- | --- | --- |
+| 1 | 1960 | 1712 | 3672 | 0.6 % |
+| 2 | 1960 | 3424 | 5384 | 0.6 % |
+| 5 | 1960 | 8560 | 10520 | 0.6 % |
+| 12 | 1960 | 20544 | 22504 | 0.6 % |
+| 16 | 1960 | 27392 | 29352 | 0.6 % |
+
+For comparison the whole `02_MultiSensorNode` build reports **25 128 B** of static
+globals, i.e. the ESP32 core, `Serial`, `SPI` and the sketch own far more than the
+library's node state. 16 sensors fit comfortably in the S3's 320 KB SRAM; the
+constraint at 16 is **bus time and host-link bandwidth**, not RAM.
+
+### 9.2 Wire cost and scheduler load at 16 sensors, 100 Hz
+
+The device sends one Rotation Vector report per period, 14 B payload, as one SHTP
+transfer of 4 + 14 = **18 B**. With continuous CS there is no second header, so:
+
+- 1600 reports/s × 18 B = **28.8 kB/s** of SPI payload;
+- at 1 MHz (125 kB/s of clocked bytes) that is ≈ **23 %** of the bus, plus one CS
+  assertion per report (1600/s ≈ 3.9 % of a 2.5 ms-per-pass budget);
+- at 3 MHz it is ≈ 7.7 %.
+
+Per report the ESP32 does one CS assertion, one 4-byte header parse, one 14-byte decode
+and one 34-byte frame build. Sixteen sensors therefore need roughly 1600 small
+transactions/s. At 18 B per transaction on 1 MHz SPI, the unavoidable bus time is
+≈ 2.3 ms of every 10 ms period; `Node`'s default `serviceBudgetUs = 2000` can cover
+that only if a pass is called more than once per 10 ms, which the sketch loop does.
+
+### 9.3 Host-link budget — the real 16-sensor limit
+
+A `QUATERNION` frame is 34 B. 1600 frames/s = **54 400 B/s**, and 8N1 UART costs
+10 bits/byte:
+
+| Link | Capacity | Utilisation at 1600 frames/s |
+| --- | --- | --- |
+| 115 200 baud | 11 520 B/s | **472 % — cannot sustain it** |
+| 460 800 baud | 46 080 B/s | 118 % — cannot sustain it |
+| 921 600 baud | 92 160 B/s | 59 % — workable |
+| USB CDC (full speed) | ≫ 1 MB/s | fine |
+
+This is the one place where "16 sensors at 100 Hz" does not just work: on a 115 200
+baud link the encoder's capacity check drops frames atomically and counts them in
+`NodeDiagnostics::framesDropped`. Either raise the link to ≥ 921 600 baud, reduce the
+per-sensor rate, batch reports, or accept counted loss. No claim of 16 × 100 Hz output
+on a 115 200 baud link is made.
+
+### 9.4 What is still an estimate
+
+- Physical service time per report on the S3 (no logic-analyser measurement of 16
+  devices).
+- Worst-case latency under a stuck INT (`maxUpdateUs` is instrumentation, not a proof).
+- Interrupt response latency at 16 devices; it is not modelled by the mock clock.

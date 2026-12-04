@@ -41,6 +41,11 @@ class MockHal : public bno085::IHal {
   uint32_t transferCalls = 0;
   uint32_t resets = 0;
 
+  // Optional: advance the mock clock on every SPI transaction. Default 0 keeps
+  // the clock static, which is what the existing deadline tests rely on. New
+  // scheduler-budget tests set it so a pass can consume time deterministically.
+  uint32_t autoAdvanceUsPerTransfer = 0;
+
   // begin() result and call counters, used by the manager rollback tests.
   bno085::Status beginResult;
   uint32_t beginCalls = 0;
@@ -75,6 +80,7 @@ class MockHal : public bno085::IHal {
     intState = false;
     failTransfers = false;
     failReadAtByte = -1;
+    autoAdvanceUsPerTransfer = 0;
     csAsserted = false;
     csAssertions = 0;
     csDeassertions = 0;
@@ -118,6 +124,7 @@ class MockHal : public bno085::IHal {
     partialPos = 0;
     assertionBytes = 0;
     presenting = true;  // this assertion presents exactly one transfer
+    clockUs += autoAdvanceUsPerTransfer;
 
     if (rx != nullptr && len > 0) {
       clockBytes(rx, len);
@@ -176,6 +183,7 @@ class MockHal : public bno085::IHal {
       partialPos = 0;
     }
     presenting = false;
+    clockUs += autoAdvanceUsPerTransfer;
 
     if (assertionBytes > maxBytesPerAssertion) {
       maxBytesPerAssertion = assertionBytes;

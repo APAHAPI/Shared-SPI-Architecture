@@ -287,3 +287,157 @@ reason the recommendation below does not fork.
 
 If review prefers the fork instead, §6 is the complete work list and P1–P4 are the
 ones that actually break multi-instance behaviour.
+
+---
+
+## 8. Re-check and third implementation (2026-12-04)
+
+Everything below was re-verified against the current sources on this date rather than
+carried over from §1–§7.
+
+### 8.1 Adafruit BNO08x — re-checked at `master`
+
+`src/Adafruit_BNO08x.cpp` still declares file-scope state and the SPI HAL ignores the
+`self` pointer it is handed:
+
+```c
+static Adafruit_SPIDevice *spi_dev = NULL;
+static int8_t _int_pin, _reset_pin;
+static Adafruit_I2CDevice *i2c_dev = NULL;
+static HardwareSerial *uart_dev = NULL;
+static sh2_SensorValue_t *_sensor_value = NULL;
+static bool _reset_occurred = false;
+```
+
+```c
+static int spihal_read(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len, uint32_t *t_us) {
+  if (!spihal_wait_for_int()) return 0;     // uses static _int_pin
+  if (!spi_dev->read(pBuffer, 4, 0x00)) return 0;   // uses static spi_dev
+  ...
+  if (!spihal_wait_for_int()) return 0;     // second wait, same static pin
+  if (!spi_dev->read(pBuffer, packet_size, 0x00)) return 0;
+}
+```
+
+Facts (source-inspected, not tested here):
+
+- One shared transport, one shared INT pin, one shared reset pin, one output slot per
+  process; every per-object `_HAL` points at the same globals.
+- `spihal_read()` reads the header and the payload in **two separate CS assertions**
+  (`Adafruit_SPIDevice::read()` asserts CS per call). That is exactly the framing this
+  project's physical Stage 2 evidence shows is unsafe on this part: the BNO085 restarts
+  its transfer presentation when CS is released. This project therefore does **not**
+  reuse that read shape.
+- `enableReport()` uses a function-local `static sh2_SensorConfig_t config`, another
+  shared slot.
+- Reusable material: protocol constants and the report-field layouts are standard
+  CEVA definitions; the driver's *transport* is not reusable for more than one device.
+
+### 8.2 M-ndak `BNO085-ESP32-Library-` — source inspection
+
+Revision `4bdece89558fadc71c49e58086a024170f85ca54`. It is a patched SparkFun driver
+(SPI/I²C, MIT) carrying a patched CEVA `sh2.c`/`shtp.c` (Apache-2.0, headers retained).
+
+**What is genuinely per-instance.** `SparkFun_BNO08x_Arduino_Library.h/.cpp` move the
+old file-scope globals into a heap `BNO08xContext` (`spiPort`, `cs`, `int_pin`,
+`reset_pin`, `sensor_value`, `reset_occurred`) reached from the HAL through a
+`BNO08xHAL` whose first member is `sh2_Hal_t`, via `ctxFromHal(self)`. That is a real
+improvement over Adafruit: two objects can hold different CS/INT pins.
+
+**What remains global.** `sh2.c`:
+
+```c
+#define SH2_MAX_INSTANCES (3)
+static sh2_t _sh2[SH2_MAX_INSTANCES];
+static sh2_AsyncEvent_t sh2AsyncEvent;
+
+static sh2_t *getActiveInstance(void) {
+    for (int n = 0; n < SH2_MAX_INSTANCES; n++)
+        if (_sh2[n].pHal != 0) return &_sh2[n];
+    return &_sh2[0];
+}
+```
+
+and almost every public entry point still has no handle:
+
+```c
+void sh2_service(void) { for (n...) if (_sh2[n].pHal && _sh2[n].pShtp) shtp_service(_sh2[n].pShtp); }
+int  sh2_getProdIds(sh2_ProductIds_t *prodIds) {
+    sh2_t *pSh2 = 0;
+    for (n...) if (_sh2[n].pHal != 0 && _sh2[n].sensorCallback == 0) { pSh2 = &_sh2[n]; break; }
+    if (pSh2 == 0) pSh2 = getActiveInstance();
+    ...
+}
+int sh2_setSensorConfig(...)      { sh2_t *pSh2 = getActiveInstance(); ... }
+int sh2_setSensorConfig_forHal(sh2_Hal_t *pHal, ...)   // added for the multi-sensor case
+```
+
+| Property | M-ndak | Evidence |
+| --- | --- | --- |
+| Per-instance pins/context | Yes | Source |
+| Per-instance SH-2 context | Three static slots | Source |
+| SH-2 API takes a handle | **No** — `getActiveInstance()` / "slot with no callback yet" | Source |
+| `sh2_service()` target | All open instances (round of `shtp_service`) | Source |
+| Product-ID request routed to a chosen device | Inferred from `sensorCallback == 0`; falls back to the first active instance | Source |
+| Feature configuration routed | `sh2_setSensorConfig_forHal` only; plain `sh2_setSensorConfig` uses the first active instance | Source |
+| SHTP instance count | `shtp_open(pHal)` returns a pointer; a per-instance table is plausible but was **not** inspected | Unknown |
+| Header/payload in one CS assertion | **No** — two `spi_read()` calls, each asserting CS | Source |
+| Unbounded waits | `opProcess()` still loops while `timeout_us == 0`; `hal_wait_for_int()` blocks up to 600 ms after reset | Source |
+| Max instances demonstrated | Claim: 3 (`SH2_MAX_INSTANCES`). No test or hardware evidence found for 3, or for more than 2, concurrent BNO085s | Not demonstrated |
+| Blocking reset inside a read | Removed (read path is non-blocking); reset is only in `hardwareReset()` | Source |
+| Extra: sensor decode | `sh2_decodeSensorEvent(ctx->sensor_value, event)` — per-context, stateless decoder | Source |
+
+License: the SparkFun-derived files are MIT with the original header, the CEVA files
+Apache-2.0 with headers retained. Any copying would require both notices. **No code
+from this project was copied into this repository.**
+
+### 8.3 Comparison with this implementation
+
+| Feature | This repo | Adafruit | M-ndak |
+| --- | --- | --- | --- |
+| Per-instance Sensor state | Yes (`Sensor` owns everything) | No (file statics) | Partly |
+| SHTP sequence state | Per sensor, per channel | One | Per SHTP instance (unverified limit) |
+| SH-2 pending request / feature match | Per sensor; report ID + command echo | One global op | Global "active instance" |
+| Product ID per device | Per sensor, request routed explicitly | One | Inferred slot |
+| Feature response routing | Per sensor | One callback slot | Active-instance heuristics |
+| Interrupt servicing | Polled level per sensor, no ISR | Blocking waits + reset on timeout | Non-blocking read, 600 ms wait after reset |
+| Continuous CS for one SHTP transfer | **Required and regression-tested** | No (two assertions) | No (two assertions) |
+| Shared bus lock / CS ownership | One mutex + CS guard | None | None (caller must not interleave) |
+| Deterministic bounded scheduling | `Node` round robin + budget | None | None (caller loops) |
+| One output sequence / HELLO per node | Yes (`Node`) | n/a | n/a |
+| Max instances shown working | 16 in host mocks; 1 physical | 1 | Claimed 3, not demonstrated |
+
+### 8.4 Direct answers
+
+1. **Does Adafruit's SH-2 integration contain state that prevents independent
+   simultaneous instances?** Yes: six file-scope objects including the SPI device, the
+   INT/reset pins and the sensor-value slot, plus CEVA's single `_sh2`, `SHTP_INSTANCES`
+   of 1 and file-static timestamp rollover in `touSTimestamp()`. A second `begin_SPI()`
+   deletes the first instance's transport.
+2. **What is reusable from Adafruit?** Protocol knowledge, not transport: the 4-byte
+   header/length/bit-15 handling, the 1 MHz mode-3 baseline and the "clear every
+   optional report flag" default. No code was copied.
+3. **Does M-ndak truly isolate everything?** No. Pin/context state is per instance, but
+   SH-2 keeps a static 3-slot table with no session handle and resolves calls through
+   `getActiveInstance()` or a "no callback registered yet" heuristic. A second device's
+   `sh2_getProdIds()` depends on slot bookkeeping rather than an explicit handle.
+4. **Does its SPI path show multiple independent SPI devices, or SPI+I2C?** It supports
+   SPI *or* I²C per instance with per-instance CS, so the transport could address
+   multiple SPI devices; but there is no evidence of two SPI devices running, and its
+   read splits header and payload across two CS assertions.
+5. **Does any implementation prove more than two physical BNO085s concurrently?** No.
+   No source, test or log inspected here demonstrates more than one; M-ndak's 3-slot
+   design is a claim without evidence.
+6. **What does this code solve that upstream does not?** Continuous-CS SHTP framing
+   (with a regression test that fails on a split read), bounded non-blocking recovery per
+   sensor, a shared-bus mutex with CS always released, per-sensor SH-2 response matching,
+   a deterministic bounded scheduler, and one node-wide output sequence.
+7. **Rewrite or retain?** Retain. The measured evidence supports keeping the HAL, the
+   continuous-CS transport and the reset/WAKE handling; only the node layer was missing.
+   A clean-room SH-2 was already justified in §7 (upstream is a singleton with unbounded
+   operation loops) and remains the right call.
+8. **Smallest safe architecture for 16?** One shared SPI bus with one lock, per-sensor
+   CS (or a mux channel selected inside the same HAL call), per-sensor SHTP + SH-2
+   context, a per-sensor bounded state machine, one node scheduler, one node output
+   writer. That is exactly what `Manager` + `Node` + `Sensor` now implement.
+

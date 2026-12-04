@@ -10,8 +10,9 @@
 #include <cstring>
 #include <vector>
 
-#include "BNO085Sensor.h"
 #include "BNO085Manager.h"
+#include "BNO085Node.h"
+#include "BNO085Sensor.h"
 #include "diag/Logger.h"
 #include "output/BinaryEncoder.h"
 #include "sh2/Sh2Client.h"
@@ -1852,6 +1853,585 @@ void testManagerDestructionAndReinit() {
   CHECK(mgr.count() == 2);
 }
 
+// ---------------------------------------------------------------------------
+// Node (Phase 2 M2): scheduler, single output writer, node-level isolation
+// ---------------------------------------------------------------------------
+
+struct NodeTable {
+  static const uint8_t kMax = 16;
+  test::MockHal hal[kMax];
+  bno085::SensorConfig configs[kMax];
+  bno085::IHal* hals[kMax];
+  // SHTP sequence per sensor/channel, so queued transfers are consecutive.
+  uint8_t nextShtpSeq[kMax];
+
+  NodeTable() : hal(), configs(), hals(), nextShtpSeq() {
+    for (uint8_t i = 0; i < kMax; ++i) {
+      // Unique CS (2,5,...,47) and INT (3,6,...,48); no NRST, so recovery uses
+      // the SHTP software-reset path. No wake pin.
+      configs[i] = bno085::SensorConfig(static_cast<int8_t>(2 + 3 * i),
+                                        static_cast<int8_t>(3 + 3 * i), -1);
+      hals[i] = &hal[i];
+    }
+  }
+};
+
+bno085::ManagerConfig nodeConfigForTest(test::BufferSink* sink = nullptr) {
+  bno085::ManagerConfig cfg;
+  cfg.log = nullptr;
+  cfg.statusIntervalMs = 0;
+  cfg.spiHz = 1000000;
+  cfg.output = sink;
+  cfg.emitBinaryFrames = (sink != nullptr);
+  return cfg;
+}
+
+struct ParsedFrame {
+  uint8_t type;
+  uint16_t sequence;
+  uint8_t sensorId;
+};
+
+// Minimal decoder for the recorded stream. Uses the documented v1 layout only:
+// A5 5A | ver | type | len(2) | seq(2) | payload | crc(2).
+std::vector<ParsedFrame> parseFrames(const std::vector<uint8_t>& bytes) {
+  std::vector<ParsedFrame> frames;
+  size_t i = 0;
+  while (i + 10 <= bytes.size()) {
+    if (bytes[i] != 0xA5 || bytes[i + 1] != 0x5A) {
+      ++i;
+      continue;
+    }
+    const uint16_t len = static_cast<uint16_t>(bytes[i + 4]) |
+                         static_cast<uint16_t>(bytes[i + 5] << 8);
+    if (len > 64 || i + 8 + len + 2 > bytes.size()) break;
+    ParsedFrame f;
+    f.type = bytes[i + 3];
+    f.sequence = static_cast<uint16_t>(bytes[i + 6]) |
+                 static_cast<uint16_t>(bytes[i + 7] << 8);
+    f.sensorId = (len > 0) ? bytes[i + 8] : 0xFF;
+    frames.push_back(f);
+    i += 8 + len + 2;
+  }
+  return frames;
+}
+
+size_t countType(const std::vector<ParsedFrame>& frames, uint8_t type) {
+  size_t n = 0;
+  for (size_t i = 0; i < frames.size(); ++i) {
+    if (frames[i].type == type) ++n;
+  }
+  return n;
+}
+
+void queueReport(NodeTable& t, uint8_t index, uint8_t reportSeq, int16_t i,
+                 int16_t j) {
+  t.hal[index].queuePacket(makePacket(
+      3, t.nextShtpSeq[index],
+      makeRotationVector(reportSeq, i, j, 0, 15872, 3, 0, 0)));
+  ++t.nextShtpSeq[index];
+}
+
+void testNodeSingleSensorOutput() {
+  test::MockHal hal;
+  test::BufferSink sink;
+  bno085::SensorConfig cfg(10, 9, 8);
+  cfg.wakePin = 14;
+  bno085::IHal* hals[1] = {&hal};
+  bno085::Node node;
+
+  CHECK(node.begin(nodeConfigForTest(&sink), hals, &cfg, 1).ok());
+  CHECK(node.active());
+  CHECK(node.count() == 1);
+
+  // Exactly one HELLO, for the node, before any other frame.
+  CHECK(sink.bytes.size() == 20);
+  CHECK(sink.bytes[0] == 0xA5);
+  CHECK(sink.bytes[1] == 0x5A);
+  CHECK(sink.bytes[2] == 1);
+  CHECK(sink.bytes[3] == 0x7F);
+  CHECK(sink.bytes[6] == 0 && sink.bytes[7] == 0);  // frame sequence starts at 0
+  CHECK(sink.bytes[8] == 1);                       // sensorCount
+
+  driveManagedSensor(*node.sensor(0), hal);
+  CHECK(node.sensor(0)->state() == bno085::State::Streaming);
+
+  // The node's view is refreshed at the end of its own update(); this sensor
+  // was driven directly, so ask for a refresh before reading its counters.
+  node.refreshDiagnostics();
+  const uint32_t writtenAfterInit = node.diagnostics().framesWritten;
+  CHECK(writtenAfterInit == 2);  // HELLO + INIT_RESULT
+  CHECK(node.diagnostics().framesDropped == 0);
+}
+
+void testNodeSingleSensorQuaternionFrame() {
+  test::MockHal hal;
+  test::BufferSink sink;
+  bno085::SensorConfig cfg(10, 9, 8);
+  bno085::IHal* hals[1] = {&hal};
+  bno085::Node node;
+  CHECK(node.begin(nodeConfigForTest(&sink), hals, &cfg, 1).ok());
+  driveManagedSensor(*node.sensor(0), hal);
+  CHECK(node.sensor(0)->state() == bno085::State::Streaming);
+
+  sink.clear();
+  hal.queuePacket(
+      makePacket(3, 0, makeRotationVector(7, 4096, 0, 0, 15872, 3, 0, 0)));
+  node.update();
+
+  CHECK(sink.bytes.size() == 34);  // one 24-byte-payload quaternion frame
+  CHECK(sink.bytes[3] == 0x01);
+  CHECK(sink.bytes[4] == 24 && sink.bytes[5] == 0);
+  CHECK(sink.bytes[8] == 0);  // sensorId
+  CHECK(sink.bytes[11] == 7); // device report sequence
+  bno085::Quaternion q;
+  CHECK(node.sensor(0)->latest(q));
+  CHECK(nearly(q.x, 0.25f));
+
+  // In node mode the per-sensor output counters are not claimed: the encoder is
+  // shared and its counters belong to the node.
+  CHECK(node.sensor(0)->diagnostics().framesWritten == 0);
+  CHECK(node.diagnostics().framesWritten == 3);  // HELLO, INIT_RESULT, QUAT
+  CHECK(node.diagnostics().framesDropped == 0);
+}
+
+void testNodeTwoSensorsInterleaved() {
+  NodeTable t;
+  test::BufferSink sink;
+  bno085::Node node;
+  CHECK(node.begin(nodeConfigForTest(&sink), t.hals, t.configs, 2).ok());
+
+  driveManagedSensor(*node.sensor(0), t.hal[0]);
+  driveManagedSensor(*node.sensor(1), t.hal[1]);
+  CHECK(node.sensor(0)->state() == bno085::State::Streaming);
+  CHECK(node.sensor(1)->state() == bno085::State::Streaming);
+
+  sink.clear();
+  queueReport(t, 0, 1, 4096, 0);   // x = 0.25
+  queueReport(t, 1, 1, 0, 4096);   // y = 0.25
+  node.update();
+
+  bno085::Quaternion q0;
+  bno085::Quaternion q1;
+  CHECK(node.sensor(0)->latest(q0));
+  CHECK(node.sensor(1)->latest(q1));
+  CHECK(nearly(q0.x, 0.25f));
+  CHECK(nearly(q0.y, 0.0f));
+  CHECK(nearly(q1.y, 0.25f));
+  CHECK(nearly(q1.x, 0.0f));
+  CHECK(node.sensor(0)->diagnostics().reportsDecoded == 1);
+  CHECK(node.sensor(1)->diagnostics().reportsDecoded == 1);
+
+  const std::vector<ParsedFrame> frames = parseFrames(sink.bytes);
+  CHECK(frames.size() == 2);
+  CHECK(frames[0].type == 0x01 && frames[0].sensorId == 0);
+  CHECK(frames[1].type == 0x01 && frames[1].sensorId == 1);
+  // One global frame sequence: strictly +1, never duplicated.
+  CHECK(frames[1].sequence == static_cast<uint16_t>(frames[0].sequence + 1));
+
+  // A report on sensor 1 must not surface on sensor 0.
+  CHECK(!node.sensor(0)->latest(q0));  // already consumed above
+  t.hal[1].queuePacket(makePacket(
+      3, t.nextShtpSeq[1],
+      makeRotationVector(2, 0, 0, 4096, 15872, 3, 0, 0)));
+  ++t.nextShtpSeq[1];
+  node.update();
+  CHECK(!node.sensor(0)->latest(q0));
+  CHECK(node.sensor(1)->latest(q1));
+  CHECK(nearly(q1.z, 0.25f));
+
+  // Independent SHTP sequence tracking: both devices start at sequence 0 and
+  // neither sees a gap caused by the other.
+  CHECK(node.sensor(0)->diagnostics().sequenceGaps == 0);
+  CHECK(node.sensor(1)->diagnostics().sequenceGaps == 0);
+}
+
+void testNodeScalingDeterministic() {
+  const uint8_t counts[5] = {1, 2, 5, 12, 16};
+  for (uint8_t c = 0; c < 5; ++c) {
+    const uint8_t n = counts[c];
+    NodeTable t;
+    test::BufferSink sink;
+    bno085::Node node;
+    const bno085::Status st =
+        node.begin(nodeConfigForTest(&sink), t.hals, t.configs, n);
+    CHECK(st.ok());
+    CHECK(node.count() == n);
+
+    for (uint8_t i = 0; i < n; ++i) {
+      driveManagedSensor(*node.sensor(i), t.hal[i]);
+      CHECK(node.sensor(i)->state() == bno085::State::Streaming);
+      CHECK(node.sensor(i)->index() == i);
+    }
+
+    sink.clear();
+    for (uint8_t i = 0; i < n; ++i) queueReport(t, i, 1, 1024, 2048);
+    node.update();
+
+    // Every configured sensor is served in one pass when the budget allows, and
+    // exactly once: no starvation, no double service.
+    CHECK(node.diagnostics().lastPassServed == n);
+    CHECK(node.diagnostics().lastPassDeferred == 0);
+    for (uint8_t i = 0; i < n; ++i) {
+      CHECK(node.sensor(i)->diagnostics().reportsDecoded == 1);
+      CHECK(t.hal[i].queue.empty());
+    }
+
+    const std::vector<ParsedFrame> frames = parseFrames(sink.bytes);
+    CHECK(frames.size() == n);
+    CHECK(countType(frames, 0x7F) == 0);  // no per-sensor HELLO
+    // Every frame carries a distinct sensor id, and the sequence is collision
+    // free across the whole node.
+    bool seen[16] = {};
+    for (size_t f = 0; f < frames.size(); ++f) {
+      CHECK(frames[f].type == 0x01);
+      CHECK(frames[f].sensorId < n);
+      seen[frames[f].sensorId] = true;
+      if (f > 0) {
+        CHECK(frames[f].sequence ==
+              static_cast<uint16_t>(frames[f - 1].sequence + 1));
+      }
+    }
+    for (uint8_t i = 0; i < n; ++i) CHECK(seen[i]);
+
+    node.end();
+    CHECK(!node.active());
+    CHECK(node.count() == 0);
+  }
+}
+
+void testNodeFairnessUnderBudget() {
+  NodeTable t;
+  test::BufferSink sink;
+  bno085::ManagerConfig cfg = nodeConfigForTest(&sink);
+  cfg.serviceBudgetUs = 100;  // less than one full sensor visit
+  cfg.maxTransfersPerVisit = 3;
+
+  for (uint8_t i = 0; i < 3; ++i) t.hal[i].autoAdvanceUsPerTransfer = 60;
+
+  bno085::Node node;
+  CHECK(node.begin(cfg, t.hals, t.configs, 3).ok());
+  for (uint8_t i = 0; i < 3; ++i) {
+    driveManagedSensor(*node.sensor(i), t.hal[i]);
+    CHECK(node.sensor(i)->state() == bno085::State::Streaming);
+  }
+
+  // Sensor 0 floods the bus with more work than one visit may drain.
+  for (uint8_t k = 0; k < 8; ++k) queueReport(t, 0, static_cast<uint8_t>(1 + k), 1024, 0);
+  queueReport(t, 1, 1, 0, 1024);
+  queueReport(t, 2, 1, 0, 2048);
+
+  for (uint8_t pass = 0; pass < 4; ++pass) node.update();
+
+  CHECK(node.diagnostics().budgetHits > 0);
+  CHECK(node.diagnostics().sensorsDeferred > 0);
+  // The flooding sensor cannot starve the others: both got their reports even
+  // though the pass budget expires inside sensor 0's visit.
+  CHECK(node.sensor(1)->diagnostics().reportsDecoded == 1);
+  CHECK(node.sensor(2)->diagnostics().reportsDecoded == 1);
+  CHECK(node.diagnostics().maxUpdateUs < 0xFFFFu);
+  // The scheduler rotates: over four passes the cursor returns to 0 and every
+  // sensor has been served at least once.
+  CHECK(node.diagnostics().passCount == 4);
+
+  // No sensor reports a protocol error: the budget only defers work.
+  for (uint8_t i = 0; i < 3; ++i) {
+    CHECK(node.sensor(i)->diagnostics().spiErrors == 0);
+  }
+}
+
+void testNodeStuckInterruptIsBounded() {
+  NodeTable t;
+  test::BufferSink sink;
+  bno085::ManagerConfig cfg = nodeConfigForTest(&sink);
+  cfg.maxTransfersPerVisit = 1;  // force one transfer per visit
+  bno085::Node node;
+  CHECK(node.begin(cfg, t.hals, t.configs, 2).ok());
+  driveManagedSensor(*node.sensor(0), t.hal[0]);
+  driveManagedSensor(*node.sensor(1), t.hal[1]);
+
+  // Sensor 0 keeps INT asserted: six pending transfers, one drained per visit.
+  for (uint8_t k = 0; k < 6; ++k) queueReport(t, 0, static_cast<uint8_t>(1 + k), 0, 0);
+  queueReport(t, 1, 1, 0, 0);
+
+  node.update();
+  CHECK(node.diagnostics().stuckNow == 1);
+  CHECK(node.diagnostics().stuckObservations >= 1);
+  // The other sensor is still served while the first stays asserted.
+  CHECK(node.sensor(1)->diagnostics().reportsDecoded == 1);
+
+  const uint32_t before = node.sensor(0)->diagnostics().reportsDecoded;
+  for (uint8_t pass = 0; pass < 3; ++pass) node.update();
+  CHECK(node.sensor(0)->diagnostics().reportsDecoded > before);
+  CHECK(node.sensor(0)->interruptPending());
+}
+
+void testNodeFailedSensorIsolation() {
+  NodeTable t;
+  test::BufferSink sink;
+  bno085::Node node;
+  CHECK(node.begin(nodeConfigForTest(&sink), t.hals, t.configs, 2).ok());
+  driveManagedSensor(*node.sensor(0), t.hal[0]);
+  driveManagedSensor(*node.sensor(1), t.hal[1]);
+  CHECK(node.sensor(1)->state() == bno085::State::Streaming);
+
+  // Three consecutive malformed transfers on sensor 1 reach the recovery
+  // threshold; sensor 0 must keep streaming and reporting.
+  for (uint8_t k = 0; k < 3; ++k) {
+    t.hal[1].queuePacket(makeHeader(4, 9, 0));  // channel 9 is invalid
+    node.update();
+  }
+  CHECK(node.sensor(1)->state() == bno085::State::Recovering ||
+        node.sensor(1)->state() == bno085::State::Failed);
+  CHECK(node.sensor(1)->diagnostics().lastError == bno085::ErrorCode::ShtpBadFrame ||
+        node.sensor(1)->diagnostics().lastRecoveryReason ==
+            bno085::ErrorCode::ShtpBadFrame);
+
+  queueReport(t, 0, 1, 4096, 0);
+  node.update();
+  bno085::Quaternion q;
+  CHECK(node.sensor(0)->latest(q));
+  CHECK(nearly(q.x, 0.25f));
+  CHECK(node.sensor(0)->state() == bno085::State::Streaming);
+  CHECK(node.sensor(0)->diagnostics().lastError == bno085::ErrorCode::None);
+
+  node.refreshDiagnostics();
+  CHECK(node.diagnostics().streamingCount == 1);
+  CHECK(node.diagnostics().sensorCount == 2);
+}
+
+void testNodeFeatureResponsesDoNotCross() {
+  NodeTable t;
+  test::BufferSink sink;
+  bno085::Node node;
+  CHECK(node.begin(nodeConfigForTest(&sink), t.hals, t.configs, 2).ok());
+
+  // Both sensors reach the Get Feature stage.
+  for (uint8_t i = 0; i < 2; ++i) {
+    t.hal[i].queuePacket(makePacket(0, 0, std::vector<uint8_t>(8, 0x42)));
+    t.hal[i].queuePacket(makePacket(1, 0, std::vector<uint8_t>(1, 0x01)));
+  }
+  node.update();
+  for (uint8_t i = 0; i < 2; ++i) {
+    t.hal[i].queuePacket(makePacket(2, 0, makeProductId(10004158u, 1u, 2, 3, 1)));
+  }
+  node.update();
+  node.update();  // set-feature on both
+  node.update();  // -> StageGetFeature on both
+  CHECK(node.sensor(0)->state() == bno085::State::Configuring);
+  CHECK(node.sensor(1)->state() == bno085::State::Configuring);
+
+  // A feature response delivered only to sensor 0 completes sensor 0.
+  t.hal[0].queuePacket(makePacket(2, 1, makeGetFeatureResponse(0x05, 10000)));
+  node.update();
+  CHECK(node.sensor(0)->state() == bno085::State::Streaming);
+  CHECK(node.sensor(1)->state() != bno085::State::Streaming);
+
+  t.hal[1].queuePacket(makePacket(2, 1, makeGetFeatureResponse(0x05, 5000)));
+  node.update();
+  CHECK(node.sensor(1)->state() == bno085::State::Streaming);
+  CHECK(node.sensor(0)->diagnostics().grantedIntervalUs == 10000);
+  CHECK(node.sensor(1)->diagnostics().grantedIntervalUs == 5000);
+}
+
+void testNodeAbsentSensorDoesNotBlockOthers() {
+  NodeTable t;
+  test::BufferSink sink;
+  bno085::Node node;
+  CHECK(node.begin(nodeConfigForTest(&sink), t.hals, t.configs, 2).ok());
+
+  driveManagedSensor(*node.sensor(0), t.hal[0]);
+  CHECK(node.sensor(0)->state() == bno085::State::Streaming);
+
+  // Sensor 1 never answers: its boot window expires on its own clock.
+  t.hal[1].advance(400000);
+  node.update();
+  CHECK(node.sensor(1)->state() == bno085::State::Recovering ||
+        node.sensor(1)->state() == bno085::State::Failed);
+  CHECK(node.sensor(1)->diagnostics().recoveryFailures >= 1);
+
+  queueReport(t, 0, 1, 4096, 0);
+  node.update();
+  bno085::Quaternion q;
+  CHECK(node.sensor(0)->latest(q));
+  CHECK(nearly(q.x, 0.25f));
+  node.refreshDiagnostics();
+  CHECK(node.diagnostics().streamingCount == 1);
+  CHECK(node.diagnostics().failedCount <= 1);
+}
+
+void testNodeTransportFaultRecoveryIsIsolated() {
+  NodeTable t;
+  test::BufferSink sink;
+  bno085::Node node;
+  CHECK(node.begin(nodeConfigForTest(&sink), t.hals, t.configs, 2).ok());
+  driveManagedSensor(*node.sensor(0), t.hal[0]);
+  driveManagedSensor(*node.sensor(1), t.hal[1]);
+
+  // Sensor 1's bus fails for three consecutive attempts. A pending transfer is
+  // left in the queue so the sensor actually attempts the read (a sensor with
+  // nothing pending never touches the bus, which is correct but proves nothing).
+  queueReport(t, 1, 2, 0, 0);
+  t.hal[1].failTransfers = true;
+  for (uint8_t k = 0; k < 4; ++k) node.update();
+  CHECK(node.sensor(1)->state() == bno085::State::Recovering ||
+        node.sensor(1)->state() == bno085::State::Failed);
+  CHECK(node.sensor(1)->diagnostics().spiErrors > 0);
+
+  // Sensor 0 is untouched: no bus errors, still streaming, still decoding.
+  CHECK(node.sensor(0)->state() == bno085::State::Streaming);
+  CHECK(node.sensor(0)->diagnostics().spiErrors == 0);
+  queueReport(t, 0, 1, 4096, 0);
+  node.update();
+  bno085::Quaternion q;
+  CHECK(node.sensor(0)->latest(q));
+
+  // Clear the fault and let sensor 1's backoff expire, then let it boot.
+  t.hal[1].failTransfers = false;
+  t.hal[1].queue.clear();  // the transfer that failed mid-attempt is gone
+  t.hal[1].advance(400000);
+  node.update();  // startBoot after backoff
+  driveManagedSensor(*node.sensor(1), t.hal[1]);
+  CHECK(node.sensor(1)->state() == bno085::State::Streaming);
+  CHECK(node.sensor(0)->state() == bno085::State::Streaming);
+  CHECK(node.sensor(0)->diagnostics().resetPulses == 0);
+}
+
+void testNodeOversizeIsolation() {
+  NodeTable t;
+  test::BufferSink sink;
+  bno085::Node node;
+  CHECK(node.begin(nodeConfigForTest(&sink), t.hals, t.configs, 2).ok());
+  driveManagedSensor(*node.sensor(0), t.hal[0]);
+  driveManagedSensor(*node.sensor(1), t.hal[1]);
+
+  // A legal but unbufferable transfer on sensor 1 only.
+  t.hal[1].queuePacket(makePacket(0, 0, std::vector<uint8_t>(600, 0x5A)));
+  queueReport(t, 0, 1, 4096, 0);
+  node.update();
+
+  bno085::Quaternion q;
+  CHECK(node.sensor(0)->latest(q));
+  CHECK(node.sensor(1)->state() == bno085::State::Streaming);
+  CHECK(node.sensor(1)->diagnostics().oversizePayloads >= 1 ||
+        node.sensor(1)->diagnostics().lastError ==
+            bno085::ErrorCode::ShtpBadFrame);
+
+  // The same sensor still decodes a normal report afterwards.
+  queueReport(t, 1, 1, 0, 4096);
+  node.update();
+  CHECK(node.sensor(1)->latest(q));
+  CHECK(nearly(q.y, 0.25f));
+}
+
+void testNodeSingleWriterOverManyReports() {
+  NodeTable t;
+  test::BufferSink sink;
+  bno085::Node node;
+  CHECK(node.begin(nodeConfigForTest(&sink), t.hals, t.configs, 3).ok());
+  for (uint8_t i = 0; i < 3; ++i) {
+    driveManagedSensor(*node.sensor(i), t.hal[i]);
+    CHECK(node.sensor(i)->state() == bno085::State::Streaming);
+  }
+
+  CHECK(countType(parseFrames(sink.bytes), 0x7F) == 1);  // one node HELLO
+  node.refreshDiagnostics();
+  const uint32_t writtenBefore = node.diagnostics().framesWritten;
+  sink.clear();
+
+  for (uint8_t round = 0; round < 10; ++round) {
+    for (uint8_t i = 0; i < 3; ++i) {
+      queueReport(t, i, static_cast<uint8_t>(round + 1), 1024, 0);
+    }
+    node.update();
+  }
+
+  const std::vector<ParsedFrame> frames = parseFrames(sink.bytes);
+  CHECK(frames.size() == 30);
+  CHECK(countType(frames, 0x7F) == 0);
+  uint8_t perSensor[3] = {0, 0, 0};
+  bool sequenceOk = true;
+  for (size_t f = 0; f < frames.size(); ++f) {
+    if (frames[f].sensorId < 3) ++perSensor[frames[f].sensorId];
+    if (f > 0 && frames[f].sequence !=
+                     static_cast<uint16_t>(frames[f - 1].sequence + 1)) {
+      sequenceOk = false;
+    }
+  }
+  CHECK(sequenceOk);
+  CHECK(perSensor[0] == 10 && perSensor[1] == 10 && perSensor[2] == 10);
+  CHECK(node.diagnostics().framesWritten - writtenBefore == 30);
+  CHECK(node.diagnostics().frameSequence ==
+        static_cast<uint16_t>(frames.back().sequence + 1));
+}
+
+void testNodeRecoverTouchesOneSensor() {
+  NodeTable t;
+  test::BufferSink sink;
+  bno085::Node node;
+  CHECK(node.begin(nodeConfigForTest(&sink), t.hals, t.configs, 2).ok());
+  driveManagedSensor(*node.sensor(0), t.hal[0]);
+  driveManagedSensor(*node.sensor(1), t.hal[1]);
+
+  const size_t sent0 = t.hal[0].sent.size();
+  CHECK(node.recover(1).ok());
+  CHECK(node.sensor(1)->state() == bno085::State::Recovering);
+  // No NRST pin: the reset is the SHTP executable RESET written to sensor 1.
+  CHECK(t.hal[1].sent.size() > 0);
+  CHECK(t.hal[0].sent.size() == sent0);
+  CHECK(node.sensor(0)->state() == bno085::State::Streaming);
+
+  // Out-of-range indices are rejected without touching the table.
+  CHECK(node.recover(2).code == bno085::Status::InvalidConfig);
+}
+
+void testNodeValidationAndRestart() {
+  NodeTable t;
+  test::BufferSink sink;
+  bno085::Node node;
+
+  CHECK(node.begin(nodeConfigForTest(&sink), t.hals, t.configs, 0).code ==
+        bno085::Status::NoSensors);
+  CHECK(node.begin(nodeConfigForTest(&sink), t.hals, t.configs, 17).code ==
+        bno085::Status::InvalidConfig);
+
+  bno085::ManagerConfig zeroBudget = nodeConfigForTest(&sink);
+  zeroBudget.serviceBudgetUs = 0;
+  CHECK(node.begin(zeroBudget, t.hals, t.configs, 1).code ==
+        bno085::Status::InvalidConfig);
+
+  // Duplicate CS is still rejected by the manager before any HAL is opened.
+  t.configs[1].csPin = t.configs[0].csPin;
+  CHECK(node.begin(nodeConfigForTest(&sink), t.hals, t.configs, 2).code ==
+        bno085::Status::DuplicatePin);
+  CHECK(!node.active());
+  CHECK(t.hal[0].beginCalls == 0);
+  t.configs[1].csPin = 5;
+
+  CHECK(node.begin(nodeConfigForTest(&sink), t.hals, t.configs, 2).ok());
+  CHECK(node.begin(nodeConfigForTest(&sink), t.hals, t.configs, 2).code ==
+        bno085::Status::AlreadyStarted);
+  node.end();
+  CHECK(!node.active());
+  CHECK(t.hal[0].endCalls == 1);
+  node.end();  // idempotent
+  CHECK(t.hal[0].endCalls == 1);
+  CHECK(node.begin(nodeConfigForTest(&sink), t.hals, t.configs, 2).ok());
+  CHECK(node.count() == 2);
+}
+
+void testNodeOutputDisabledByDefault() {
+  NodeTable t;
+  bno085::Node node;
+  CHECK(node.begin(nodeConfigForTest(nullptr), t.hals, t.configs, 2).ok());
+  driveManagedSensor(*node.sensor(0), t.hal[0]);
+  CHECK(node.sensor(0)->state() == bno085::State::Streaming);
+  CHECK(node.diagnostics().outputEnabled == false);
+  CHECK(!node.sensor(0)->diagnostics().outputEnabled);
+  CHECK(node.diagnostics().framesWritten == 0);
+  CHECK(node.diagnostics().framesSuppressed == 0);
+}
+
 } // namespace
 
 int main() {
@@ -1940,6 +2520,22 @@ int main() {
       {"manager_first_sensor_failure", testManagerFirstSensorBeginFailure},
       {"manager_later_sensor_failure", testManagerLaterSensorBeginFailure},
       {"manager_destruction_reinit", testManagerDestructionAndReinit},
+      {"node_single_sensor_output", testNodeSingleSensorOutput},
+      {"node_single_sensor_frame", testNodeSingleSensorQuaternionFrame},
+      {"node_two_sensors_interleaved", testNodeTwoSensorsInterleaved},
+      {"node_scaling_deterministic", testNodeScalingDeterministic},
+      {"node_fairness_under_budget", testNodeFairnessUnderBudget},
+      {"node_stuck_interrupt_bounded", testNodeStuckInterruptIsBounded},
+      {"node_failed_sensor_isolation", testNodeFailedSensorIsolation},
+      {"node_feature_responses_no_cross", testNodeFeatureResponsesDoNotCross},
+      {"node_absent_sensor", testNodeAbsentSensorDoesNotBlockOthers},
+      {"node_transport_recovery_isolated",
+       testNodeTransportFaultRecoveryIsIsolated},
+      {"node_oversize_isolation", testNodeOversizeIsolation},
+      {"node_single_writer", testNodeSingleWriterOverManyReports},
+      {"node_recover_one_sensor", testNodeRecoverTouchesOneSensor},
+      {"node_validation_restart", testNodeValidationAndRestart},
+      {"node_output_disabled", testNodeOutputDisabledByDefault},
   };
 
   std::printf("BNO085Multi host tests (%u cases)\n", static_cast<unsigned>(sizeof(tests) / sizeof(tests[0])));

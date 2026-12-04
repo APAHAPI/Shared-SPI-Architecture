@@ -9,6 +9,7 @@
 #include "BNO085Config.h"
 #include "BNO085Types.h"
 #include "BNO085Manager.h"
+#include "BNO085Node.h"
 #include "BNO085Sensor.h"
 #include "diag/Logger.h"
 #include "output/IOutputSink.h"
@@ -20,8 +21,6 @@
 #include "output/ArduinoSink.h"
 #endif
 
-namespace bno085 {
-constexpr uint16_t kLibraryVersion = 0x0001;  // 0.1
-}
+// kLibraryVersion lives in BNO085Config.h so portable code can use it.
 
 #endif // BNO085_MULTI_H

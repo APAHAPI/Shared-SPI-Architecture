@@ -20,6 +20,8 @@ CS-driven bus, not a byte queue:
   illegal sequence is recorded as a `csViolation`;
 - `failTransfers` / `failReadAtByte` inject a bus failure, including mid-transfer, so
   the test can verify that CS is released and the bus lock dropped;
+- `autoAdvanceUsPerTransfer` (default 0) optionally advances the mock clock per
+  transaction, which is what lets a node-budget test expire a pass deterministically;
 - `sent` captures every byte the driver wrote, so command framing is asserted
   byte-for-byte; `intState` forces the interrupt line, and `clockUs` is a manual clock
   so every timeout is tested without sleeping.
@@ -46,6 +48,7 @@ is what the hardware bring-up checklist is for.
 | Sensor recovery | boot-timeout recovery success, bounded backoff sequence, attempt exhaustion → terminal `Failed`, no bus traffic in terminal state, manual recovery after terminal failure, rate limiting |
 | Sensor fault triggers | consecutive SPI transfer failures, report silence → `Degraded` → recovery, output sink full/unavailable counters, polling observation timestamp shared across one drain |
 | Manager (M1) | single/two-sensor start, deterministic indices, copied configs, duplicate CS/INT/NRST/WAKE, cross-role reuse, bus-pin collision, invalid pin/config rejection, first/later start-failure rollback, destruction and re-init |
+| Node (M2) | one HELLO per node with the real count, one node-wide frame sequence, 1/2/5/12/16 mock sensors each served exactly once per pass, budget deferral and rotation fairness, stuck-INT bounded work, one sensor malformed/oversize/bus-faulted while the other keeps streaming, feature responses never completing the wrong sensor, per-sensor `recover()` not touching its neighbours, validation and restart |
 
 ## Running
 
@@ -63,9 +66,12 @@ sh test/native/build_gcc.sh
 
 Both print `RESULT: PASS` and exit non-zero on failure.
 
-The current suite is 61 cases / 438 checks, 0 failures. Counts in this file are exact
-only for the run recorded in `hardware_test_report.md`; add cases rather than trimming
-them when extending coverage.
+The current suite is **93 cases / 1056 checks, 0 failures** (MSVC 2022 run, 2026-12-04).
+Add cases rather than trimming them when extending coverage.
+
+Node-mode scheduling tests set `MockHal::autoAdvanceUsPerTransfer` so a pass consumes a
+deterministic amount of the mock clock; it defaults to 0, which is why the earlier
+deadline tests still observe a frozen clock.
 
 ## Known non-goals
 

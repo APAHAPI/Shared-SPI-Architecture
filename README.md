@@ -1,18 +1,22 @@
 # BNO085Multi — modular multi-sensor BNO085 library for ESP32-S3
 
-A ground-up Arduino library for **1–20 BNO085 IMUs on one shared SPI bus**, built for a
-professional motion-capture system. The BNO085 performs its own sensor fusion; the
-ESP32-S3 only moves bytes, keeps state separate per device, timestamps and forwards.
+A ground-up Arduino library for **1–16 BNO085 IMUs per ESP32 node on one shared SPI
+bus**, built for a professional motion-capture suit. The BNO085 performs its own
+sensor fusion; the ESP32-S3 only moves bytes, keeps state separate per device,
+timestamps and forwards.
 
-> **Status: Phase 1 — single-sensor baseline.**
-> The driver source exists, compiles for the ESP32-S3 and passes its host tests.
-> Hardware validation is **in progress**: stages 1–2 (bus, CS, SHTP framing) are
-> confirmed on a physical BNO085, including the continuous-CS read fix that reads the
-> 276-byte advertisement coherently. Stage 3 onwards (product ID, Rotation Vector
-> configuration, streaming) is **blocked at Product ID**: PS0/WAKE is not wired to a
-> GPIO, so the hub ignores host writes while INT is idle. See
+The suit is **four independent nodes** — left hand, right hand, upper body, lower
+body — each with its own ESP32 and its own host link. 16 sensors is the per-node
+design target; it is not a suit total and no single ESP32 is expected to carry the
+whole suit. See [ARCHITECTURE §0](docs/ARCHITECTURE.md#0-system-context-four-independent-nodes).
+
+> **Status: Phase 2 — per-node multi-sensor software (M1 manager + M2 node).**
+> The single-sensor path is physically validated through Stage 2 and its host suite
+> is green; the multi-sensor path is host-tested with 1, 2, 5, 12 and 16 emulated
+> devices and compiles for the ESP32-S3, but **has not been validated with more than
+> one physical BNO085**. Only one sensor is connected. See
 > [Validation status](#validation-status) and
-> [hardware_test_report.md](hardware_test_report.md) for the evidence.
+> [hardware_test_report.md](hardware_test_report.md) for the physical evidence.
 
 ## Validation status
 
@@ -20,12 +24,13 @@ Kept deliberately granular. "Compiles" is not "works", and simulated is not phys
 
 | Category | State |
 | --- | --- |
-| Implemented | HAL, shared SPI bus manager, per-instance SHTP transport, minimal SH-2 (product ID, reset, set/get feature, Rotation Vector), `Sensor` state machine with bounded automatic recovery, CRC-framed binary output with loss accounting, single-sensor example, host test suite, and a minimal multi-sensor `Manager` with pin validation and partial-start rollback (M1) |
-| Compiled | `esp32:esp32:esp32s3`, ESP32 Arduino core 3.3.12 — 327 274 B flash (24 %), 24 640 B static RAM (7 %) for the example (`--warnings all`, no diagnostics) |
-| Host-unit-tested | 78 cases / 590 checks, 0 failures (MSVC 2022, `test/native`); `cl /analyze` 0 warnings |
-| Simulated | Mock-HAL models CS assertion/deassertion and transaction boundaries; manager tests cover two instances and rollback. No 20-instance simulation yet |
-| Physically tested | Stages 1–2 with the continuous-CS read fix: ESP32-S3 + Adafruit BNO085 on COM11 (CH343 UART bridge), SPI mode 3 @ 1 MHz. Boot after reset **93.9 ms**; the **276 B channel-0 advertisement** (272-byte payload) is read in **one CS assertion**; `oversize=0`, `badFrag=0`, `seqGaps=0`; 0 bus errors, 0 lock timeouts |
-| Blocked | Product ID (`product=0x00000000`, `sh2-timeout`): PS0/WAKE is tied HIGH instead of wired to a GPIO, so writes with INT idle are ignored. SH-2 init and streaming were not reached |
+| Implemented | HAL, shared SPI bus manager, per-instance SHTP transport, minimal SH-2 (product ID, reset, set/get feature, Rotation Vector), `Sensor` state machine with bounded automatic recovery, CRC-framed binary output with loss accounting, `Manager` (M1: ownership, validation, rollback) and `Node` (M2: bounded round-robin scheduler, node diagnostics, one output writer and one frame sequence), two examples, host test suite |
+| Compiled | `esp32:esp32:esp32s3`, ESP32 Arduino core 3.3.12 (`--warnings all`): `01_SingleSensor` 327 418 B flash (24 %), 24 648 B static RAM (7 %); `02_MultiSensorNode` (16-sensor table) 329 310 B flash (25 %), 25 128 B static RAM (7 %) |
+| Host-unit-tested | 93 cases / 1056 checks, 0 failures (MSVC 2022, `test/native`); `cl /analyze` 0 warnings |
+| Simulated | Mock-HAL models CS assertion/deassertion, transaction boundaries and an optional advancing clock. Node tests run 1, 2, 5, 12 and 16 mock sensors: deterministic rotation, budget deferral, stuck-INT fairness, cross-sensor feature-response isolation, malformed/oversize/bus-fault isolation, per-sensor recovery. **Simulated timing is not physical timing** |
+| Physically tested | **One sensor only.** Stages 1–2 with the continuous-CS read fix: ESP32-S3 + Adafruit BNO085 on COM11 (CH343 UART bridge), SPI mode 3 @ 1 MHz. Boot after reset **93.9 ms**; the **276 B channel-0 advertisement** (272-byte payload) is read in **one CS assertion**; `oversize=0`, `badFrag=0`, `seqGaps=0`; 0 bus errors, 0 lock timeouts. That run predates the `Node` code; the `Node` path has not been run on hardware at all |
+| Not physically tested | Product ID / Rotation Vector / streaming on the current code path, and **every multi-sensor scenario**. 2, 5, 12 and 16 physical BNO085s have never been connected |
+| Open hardware decisions | SPI multiplexer part/topology, INT aggregation, WAKE and NRST routing, and power/ground distribution for the modular harness are **not yet specified**; the software models per-sensor CS (or a mux channel selected by the same call) and does not assume one GPIO per sensor in the protocol layer |
 
 Not yet physically tested: product ID retrieval, Rotation Vector configuration at
 100 Hz, report decode, the 10-minute soak, the disconnected-INT timeout, 30 cold boots,
@@ -87,6 +92,7 @@ call. Sensors reach `Streaming` asynchronously.
 | Sketch | Purpose |
 | --- | --- |
 | `examples/01_SingleSensor` | Full Phase 1 acceptance sketch: init, streaming quaternions, `r`/`d`/`q`/`h` serial commands, optional binary output (`BNO085_BINARY_OUTPUT 1`) |
+| `examples/02_MultiSensorNode` | Node-level API: 16-entry wiring table, one `Node` owning scheduler and output, node + per-sensor diagnostics, `recover(0)` on a serial command. **Compile-verified only**; only its sensor-0 wiring matches the bench |
 | `test/hardware/01_HeaderProbe` | Diagnostic stage 1–2 sketch (v4): measures boot time, prints raw SHTP headers and reads complete packets inside one CS assertion, without involving SH-2. Use this first when bringing up new wiring |
 | `test/hardware/02_TransportDrain` | Regression harness for the continuous-CS read: drives the real `ShtpTransport` against the device and asserts the 276 B advertisement is delivered as one channel-0 packet, one CS assertion per packet, with the stream idle afterwards |
 
@@ -106,8 +112,10 @@ transaction, the 276 B advertisement read whole, mid-transfer failure releasing 
 oversized-transfer drain, fragmentation, sequence handling, Rotation Vector decode, Q14
 conversion, timestamp reconstruction and observation-time semantics, timeouts, the init
 state machine, bounded automatic recovery (backoff, exhaustion, manual recovery,
-transport fault and report silence) and observable output drops. See
-[test/native/README.md](test/native/README.md) for what is simulated and what is not.
+transport fault and report silence), observable output drops, manager validation and
+rollback, and the node scheduler at 1/2/5/12/16 instances (fairness under budget, stuck
+INT, one failing sensor not affecting the others, one frame sequence and one `HELLO`).
+See [test/native/README.md](test/native/README.md) for what is simulated and what is not.
 
 ## Documents
 
@@ -122,13 +130,15 @@ transport fault and report silence) and observable output drops. See
 
 ## Design in one paragraph
 
-Four independent layers plus a scheduler: a **HAL** (SPI transactions, CS, INT, reset,
-time), a **shared SPI bus manager** (one mutex, one transaction at a time, CS always
-released on every exit path), a **per-sensor SHTP transport** (framing, channels,
-sequence numbers, bounded reads) and a **per-sensor SH-2 client** (product ID, report
-configuration, report decode, hub timestamping). Each `Sensor` owns its SHTP and SH-2
-context, so nothing about a device lives in file-scope state. Changing the sensor count
-is a runtime parameter, never a source edit.
+Four layers plus two owners: a **HAL** (SPI transactions, CS, INT, reset, time), a
+**shared SPI bus manager** (one mutex, one transaction at a time, CS always released on
+every exit path), a **per-sensor SHTP transport** (framing, channels, sequence numbers,
+bounded reads) and a **per-sensor SH-2 client** (product ID, report configuration,
+report decode, hub timestamping). Each `Sensor` owns its SHTP and SH-2 context, so
+nothing about a device lives in file-scope state. On top, one **Manager** owns the
+table and its validation, and one **Node** owns the bounded round-robin scheduler and
+the single output writer (one frame sequence, one `HELLO` for the node). Changing the
+sensor count is a runtime parameter, never a source edit.
 
 Timestamps: `tHostUs` is ESP32 `micros()` when the polling loop first observes H_INTN
 asserted; it is not the physical edge time (Phase 1 uses polling, not an ISR). `tMeasUs`
@@ -142,9 +152,9 @@ preserved alongside.
 
 ## Phase 1 limitations
 
-- One physical sensor. Multi-sensor scheduling, `Manager`, aggregation and ring buffers
-  are Phase 2+; the per-instance design is what makes that a scheduling change rather
-  than a rewrite.
+- One physical sensor. Multi-sensor scheduling and output ownership exist (`Node`) and
+  are host-tested, but no multi-sensor hardware run has happened; aggregation lanes and
+  ring buffers remain future work.
 - Rotation Vector only. A Game Rotation Vector request is rejected rather than
   silently substituted.
 - `Sensor::get()` returns `false`; optional reports are not decoded yet.

@@ -55,6 +55,21 @@ class Sensor {
   bool configure(Report report, uint32_t intervalUs);
   void disable();
 
+  // Node mode (Phase 2 M2). A node owns exactly one BinaryEncoder and one frame
+  // sequence for the whole node; every sensor writes through it, so no sensor
+  // emits its own HELLO or its own sequence. Attaching a shared encoder also
+  // suppresses this sensor's HELLO: the node emits one for the whole table.
+  // Pass nullptr to detach (the per-sensor encoder is used again).
+  //
+  // Attach after begin() (which is what the node does); the sensor still runs
+  // its state machine and diagnostics, it just does not own the output.
+  void attachSharedEncoder(BinaryEncoder* encoder);
+
+  // True when this sensor still wants service: H_INTN is asserted after its
+  // bounded visit. The scheduler uses this to detect a device that keeps the
+  // line low without ever finishing, without letting it starve the others.
+  bool interruptPending() const { return intPending_; }
+
  private:
   enum InitStage : uint8_t {
     StageIdle = 0,
@@ -64,6 +79,10 @@ class Sensor {
     StageGetFeature,
     StageStream,
   };
+
+  // The encoder every frame goes through: the node's when one is attached,
+  // otherwise this sensor's own.
+  BinaryEncoder& out();
 
   static void channelThunk(void* context, uint8_t channel,
                            const uint8_t* payload, uint16_t len, uint32_t tUs);
@@ -102,6 +121,7 @@ class Sensor {
   ShtpTransport shtp_;
   Sh2Client sh2_;
   BinaryEncoder encoder_;
+  BinaryEncoder* sharedEncoder_;
   IOutputSink* output_;
   ManagerConfig manager_;
   SensorConfig cfg_;

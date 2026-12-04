@@ -6,6 +6,63 @@ verified on hardware.
 
 ---
 
+## 0. System context: four independent nodes
+
+The full motion-capture suit is **four independent ESP32 nodes** — left hand, right
+hand, upper body, lower body — plus a PC that applies the kinematics model. No ESP32
+is asked to own the whole suit, and no node depends on another node being alive.
+
+| Node | Typical sensor count | Design maximum |
+| --- | --- | --- |
+| Left hand | 8–12 | 16 |
+| Right hand | 8–12 | 16 |
+| Upper body | 8–12 | 16 |
+| Lower body | 6–10 | 16 |
+
+Consequences that shape the code:
+
+1. **16 is a per-node design target, not a suit total.** The default
+   `BNO085_MAX_SENSORS` is 20 so the table has headroom; the supported and tested
+   design point is 16.
+2. **Each node owns its host link.** Frame sequences, `HELLO` and diagnostics are
+   per node, which is why one `Node` owns one output writer (§5.6).
+3. **Node failure is bounded.** A node that loses one sensor keeps streaming the
+   others; a node that dies costs only its own limb in the PC model.
+4. **Sensor identity is node-local.** The PC's record identity is (node id, sensor
+   id); this library supplies `sensorId` 0..15 within its node.
+
+### 0.1 What the MDPI paper does and does not establish
+
+Fei et al., *Development of a Wearable Glove System with Multiple Sensors for Hand
+Kinematics Assessment*, Micromachines 2021, 12(4), 362,
+<https://www.mdpi.com/2072-666X/12/4/362>.
+
+| Paper statement | Location | Relevance here |
+| --- | --- | --- |
+| Sensors are **MPU-9250** (InvenSense), not BNO085 | §2.1 | Different part, different protocol, different fusion owner |
+| **12** nine-axis IMMU sensors on the glove | Abstract, §1, §5 | Comparable per-hand scale; below the 16 design target |
+| Controller is an **Arduino Leonardo** | §2.1 | Different MCU; not an ESP32-S3 resource argument |
+| The controller collects the sensors over **one SPI bus** | §2, §2.1 | Confirms multiple SPI IMUs on one bus is an established architecture |
+| The controller has **21 digital I/O**, 7 PWM, 6 analog | §2.1 | Selection/control lines are the binding constraint, not the bus |
+| Sample rate **100 Hz** for all sensors | §2.1 | The rate used throughout this project |
+| Host link is **wired UART or Bluetooth**, wired reported more efficient and reliable at high rates | §2.1 | Supports the wired per-node link here |
+| 2nd-generation glove uses a **flexible PCB**, sensors soldered directly, silicone coating | §2.2, Figure 5 | Interconnect reliability is a hardware problem, solved in hardware |
+| "Multi-sensor fusion algorithm … onboard motion fusion processor that comes with MPU-9250" | §2.1 | MPU-9250 has its own DMP; the paper *also* runs a host-side complementary filter (§3.2, Figure 7). The BNO085, by contrast, produces Rotation Vector itself, so this project performs **no** fusion on the ESP32 |
+| Figure 2 | §2.1 | The diagram is the only place a selection topology could be shown; the text does not state that a multiplexer was used, and this audit does not infer one from the figure |
+
+Recorded inconsistency (not silently reconciled): §2.2 says "**12** IMMU sensors are
+placed on hand phalanges **and one** IMMU sensor is placed on the back of the hand",
+then that "joint angles … can be estimated by the orientation of **11** IMMU sensors",
+while §5 maps "all the **12** IMMU sensors" to virtual joints. The count is therefore
+12, 13 or 11 depending on the sentence. This project does not rely on the paper for a
+count; it relies on it only for the architectural claim that one MCU can acquire
+multiple identical SPI IMUs and forward them frame by frame.
+
+What the paper is **not** evidence for: that multiple BNO085s were tested, that any
+of its software applies to BNO085, or that its CS/INT topology matches this one.
+
+---
+
 ## 1. Design rules
 
 These rules are normative for the implementation. Each one exists because a specific
@@ -298,9 +355,68 @@ pointers to the caller's configuration arrays, so those may be temporaries.
 `Sensor`, and leaves `active() == false`, `count() == 0`. `end()` is idempotent
 and the destructor calls it. A failed `begin()` can be retried.
 
-M1 does not include a scheduler or output ownership: per-sensor `update()` is
-called by the application, and the single-encoder output remains M5/M2. See
-`API.md` §3 for the validation rules and the cleanup limitation.
+M1 does not include a scheduler or output ownership. See `API.md` §3 for the
+validation rules and the cleanup limitation; M2 (§5.6) adds both.
+
+### 5.6 Node ownership (M2, implemented)
+
+`bno085::Node` is the per-ESP32 owner. It holds one `Manager`, one
+`BinaryEncoder`, one `ManagerConfig` copy and one scheduler cursor:
+
+```cpp
+bno085::Node node;
+node.begin(managerConfig, hals, sensorConfigs, 16);  // one HELLO, count = 16
+void loop() { node.update(); }                       // bounded rotation
+```
+
+**Why the node, and not the sensor, owns output.** A frame sequence and a `HELLO`
+describe a *link*, and there is one host link per node. With an encoder per sensor,
+16 sensors each started their sequence at 0 and each emitted a `HELLO` claiming one
+sensor: the receiver could not tell a gap from a different sensor's counter. In node
+mode the sensors write through one encoder (`Sensor::attachSharedEncoder`) and the
+node emits the single `HELLO`; per-sensor `Diagnostics::framesWritten` is left at 0
+rather than mirroring node-wide numbers, and `NodeDiagnostics` is the single source
+of output truth. Standalone `Sensor` use keeps its own encoder unchanged, which is
+why the single-sensor stream stays byte-identical.
+
+**Scheduler.** `Node::update()` is a deterministic round robin over the table:
+
+```
+start = clock->timeUs();  served = 0;  visited = 0
+for n in 0..count-1:
+    index = (cursor + n) % count
+    if served > 0 and clock->timeUs() - start >= serviceBudgetUs:
+        deferred = count - n; budgetHits++; break
+    visited++
+    if sensor(index) is not terminal: sensor(index)->update(); served++
+    if sensor(index)->interruptPending(): stuckNow++
+cursor = (cursor + visited) % count
+```
+
+Properties:
+
+- **Bounded twice.** `Sensor::update()` bounds its own visit
+  (`maxTransfersPerVisit`, its own `serviceBudgetUs`); the node bounds the whole
+  pass. There is no unbounded drain loop anywhere.
+- **A pass always progresses.** The budget is checked only after the first sensor
+  has been served, so a single fast device cannot make `update()` a no-op.
+- **Fair.** Rotation starts where the previous pass stopped and advances by what was
+  *visited*, not by what succeeded, so a failed sensor cannot pin the cursor.
+- **Stuck INT is visible and harmless.** A sensor whose H_INTN is still asserted
+  after its bounded visit is counted (`stuckNow`, `stuckObservations`) and simply
+  gets the next rotation slot; the others are still served.
+- **Deterministic in host tests.** Time comes from `hals[0]` (all HALs on a node read
+  the same `micros()` domain), so a mock clock reproduces a schedule exactly.
+
+**Isolation.** One sensor's transport fault, malformed frame, oversize transfer,
+boot timeout or feature timeout changes only that sensor's state machine. The node
+never resets a sibling: `Node::recover(i)` forwards to sensor `i`, and recovery stays
+per sensor unless the hardware ties NRST lines together (§7.5).
+
+**Manager validation is unchanged and runs first.** Duplicate CS/INT/NRST/WAKE,
+bus-pin collisions, unsupported reports and extra reports are rejected before any HAL
+is opened. `Node::begin` additionally rejects `count == 0`, `count > kMaxSensors` and
+`serviceBudgetUs == 0`.
 
 ---
 
@@ -375,7 +491,7 @@ per-sensor edge field and set an atomic pending bit. The SPI drain stays in `upd
 
 ### 6.5 Round-robin service loop
 
-The multi-sensor loop below is the Phase 2 target. Phase 1 has one sensor and
+Implemented by `Node::update()` (M2, §5.6). Phase 1 has one sensor and
 `Sensor::update()` performs the equivalent work without a drain queue.
 
 ```
