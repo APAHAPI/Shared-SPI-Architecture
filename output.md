@@ -2544,3 +2544,115 @@ Nothing here was fabricated or inferred from earlier reports: the 85 ms interval
 silence warnings are reported as measured, with the harness-side explanation shown to
 fit the timing (three dumps, three warnings, each immediately after its dump). Orientation
 accuracy was not measured and is not claimed.
+
+---
+
+# Phase 2 Node — Final Consolidated Report (for AI agent review)
+
+**Appended 2026-12-05 after the work was committed by the user as `b653c82`.**
+This section restates the final report exactly as delivered, with post-commit verification.
+It does not replace any earlier section; §§1–11 above are the original task record.
+
+## 1. Branch and HEAD
+
+| | |
+|---|---|
+| Branch | `main` |
+| Initial HEAD | `f1d911b` — *Add node-level multi-sensor scheduler* |
+| Final HEAD | `b653c82` — *Validate node path and mirror SPI transactions* (user commit; tree clean) |
+
+All code work was done at `f1d911b`; the user committed it. No Git mutations were performed by the agent.
+
+## 2. Git status
+
+- **Initial:** clean at `f1d911b`.
+- **After the work:** 8 modified files (+687/−7), untracked `examples/03_NodeSingleSensor/`, nothing staged.
+- **Final:** working tree clean; the same 9 paths are in `b653c82`.
+
+```
+ README.md                                            |  10 +-
+ docs/API.md                                          |   7 +
+ examples/03_NodeSingleSensor/03_NodeSingleSensor.ino | 374 ++++++++++++++
+ hardware_test_report.md                              | 317 +++++++++++++
+ output.md                                            | 322 ++++++++++++++
+ src/BNO085Sensor.cpp                                 |   6 +
+ test/native/README.md                                |   6 +-
+ test/native/mock_hal.h                               |   5 +-
+ test/native/test_main.cpp                            |  21 ++
+ 9 files changed, 1061 insertions(+), 7 deletions(-)
+```
+
+The complete diff for every file is in `output.md` §8 (`## 8. Complete diff of modified files`) and §9 (`## 9. The added file`); it is exactly `git show b653c82`. The only production-code change is the counter mirror:
+
+```diff
+ void Sensor::mirrorStats() {
++  // One CS assertion per HAL transfer; the HAL owns the count, the sensor only
++  // reports it. Before this line the field was declared and printed but never
++  // written, so every diagnostics dump claimed zero SPI transactions even while
++  // it counted hundreds of SHTP packets (found on the bench 2026-12-05).
++  diag_.csTransactions = hal_.transferCount();
+```
+
+with the mock aligned to `csAssertions` and a new regression test `sensor_spi_counters_mirrored`.
+
+## 3. Native tests (Host-tested)
+
+`cmd.exe //c "test\native\build_msvc.bat"` → **94 cases / 1065 checks, 0 failures, PASS**. Re-run against the committed tree with the same result. This matches the README's updated 94/1065 (the original 93/1056 was incremented only by the new regression test; it was not doctored to fit old numbers).
+
+## 4. ESP32-S3 compiles (Compile-verified)
+
+`arduino-cli 1.6.0`, ESP32 core 3.3.12, FQBN `esp32:esp32:esp32s3`, `--warnings all`, no warnings:
+
+| Sketch | Flash | Static RAM |
+|---|---:|---:|
+| `01_SingleSensor` | 327 454 B | 24 648 B |
+| `02_MultiSensorNode` | 329 346 B | 25 128 B |
+| `03_NodeSingleSensor` (text) | 332 550 B | 24 408 B |
+| `03_NodeSingleSensor` (binary) | 343 162 B | 24 424 B |
+
+## 5. COM11 and upload
+
+COM11 identified as `USB-Enhanced-SERIAL CH343`, `USB\VID_1A86&PID_55D3\5C4D028818` — the expected bridge. COM3 (Intel AMT) left untouched. Uploads to COM11 succeeded; no erasure, eFuse, partition or bootloader changes.
+
+## 6. GPIO14 WAKE verification (Physically verified)
+
+GPIO14 is the PS0/WAKE output: configured as output, driven high as the wake line, and pulsed after reset per the driver's timing (no arbitrary change made). Bench evidence: `wake: INT after 573–861 µs` after each WAKE assertion, and the BNO085 responded to post-advertisement writes (product ID + feature set) — functional proof that WAKE works after boot. PS1 is tied to 3.3 V and the software assumes SPI mode 3 at 1 MHz, consistent with that.
+
+## 7. Physical measurements (Physically verified)
+
+- **Boot/init:** `begin`→Streaming ≈ 0.27 s; ROM→first report ≈ 1.3 s; advertisement 276 B (272 payload) in one CS; `part=10004148 build=6 fw=3.2.13 resetCause=4`; RV interval granted 10 000 µs.
+- **Streaming (binary decode):** 3 494 frames, 1 HELLO with `sensor_count=1`, 1 INIT_RESULT, seq 0→3493 with zero gaps, 0 CRC errors, 3 492 quaternions on sensor id 0, norms valid, 99.82 Hz.
+- **Soak (620 s):** 61 639 reports (99.4 Hz), `csTransfers=59 759`, 0 SPI/SHTP/SH-2 errors, 0 recovery, 0 deferred, `maxUpdateUs=12 606`. Three ~85 ms gaps coincide exactly with three ~1 kB diagnostics dumps (~90 ms at 115200) against the 75 ms silence window; the report counter never stopped and seq stayed gapless, so this is logging backpressure, not data loss.
+- **Recovery (Test D):** manual `r` → `recover s0 -> ok`, epoch 3, streaming restored in ≈0.6 s, `recoverySuccesses=1`.
+- **Defect fixed and re-verified on hardware:** `csTransfers` was always 0; after the fix the board prints 784 vs `shtp packets=782`.
+
+## 8. Evidence classification
+
+| Result | Class |
+|---|---|
+| Boot, SPI init, WAKE/INT timing, advertisement, product ID/fw, SH-2 init, RV config, streaming, 620 s soak, manual recovery | **Physically verified** |
+| `csTransfers` counter defect repro + fix confirmed on board | **Physically verified** |
+| 94 cases / 1065 checks native suite | **Host-tested** |
+| All four ESP32-S3 builds | **Compile-verified** |
+| Mock-HAL behaviours, simulated timing | **Simulated** |
+| Multi-sensor physical behaviour, mux/INT aggregation, cross-sensor recovery isolation, electrical fault injection | **Not tested** |
+
+## 9. Documents updated
+
+- `hardware_test_report.md` — appended §15 (317 lines): HEAD, hardware/COM11 IDs, wiring, WAKE evidence, builds, uploads, flash/RAM, init, product ID, RV, rate, soak, counters, recovery, limitations, classification. Earlier sections untouched.
+- `output.md` — appended §§1–11 task report (322 lines) with the full diff; plus this §12 consolidated report. Historical 2 224 lines preserved.
+- `README.md` — validation rows updated, transport-only physical test kept distinct, no multi-sensor physical claim.
+- `docs/API.md` — `csTransactions` semantics documented; `spiTransfers`/`transferBytes`/`busTimeouts` noted as not yet populated.
+- `test/native/README.md` — counts + mock definition.
+
+## 10. Remaining blockers
+
+1. **Only one physical BNO085.** Multi-sensor, mux/INT aggregation and cross-sensor recovery isolation cannot be physically validated. No multi-sensor claim is made.
+2. **No electrical fault injection** was permitted or performed; SPI/SHTP/SH-2 error paths remain Host-tested/Simulated only.
+3. **Diagnostics blocking gap.** The three ~85 ms gaps under diagnostics are explained but not eliminated (logging at 115200 cannot keep up while dumping ~1 kB); no data loss observed.
+
+**Verdict:** the one-sensor Phase 2 Node path passes physical validation on COM11, with all results classified above; nothing was inferred from mocks or compilation.
+
+## 11. What was and was not independently checked (post-commit)
+
+Re-verified against the committed tree: `git status` clean, `git log` shows `b653c82` containing all 9 paths, the counter fix and regression test are present in source, and the native suite rebuilt to **1065 checks / 0 failures** at this HEAD. The hardware measurements above are the session's captured logs (`build/phys_*.log`, gitignored) and were not re-run after the commit; the sketch and driver bytes are unchanged by the commit itself.
