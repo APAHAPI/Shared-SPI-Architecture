@@ -2432,6 +2432,26 @@ void testNodeOutputDisabledByDefault() {
   CHECK(node.diagnostics().framesSuppressed == 0);
 }
 
+// Bench 2026-12-05: every diagnostics dump reported csTransfers=0 while SHTP
+// counted hundreds of packets, because nothing copied IHal::transferCount().
+void testSensorSpiCountersAreMirrored() {
+  SensorFixture fx;
+  CHECK(fx.sensor.begin(fx.manager, fx.config, 0).ok());
+  CHECK(fx.sensor.diagnostics().csTransactions == 0);
+
+  finishBootToStreaming(fx);
+  const uint32_t afterInit = fx.sensor.diagnostics().csTransactions;
+  CHECK(afterInit > 0);
+  // The sensor must report the HAL's count, not a second, drifting one.
+  CHECK(afterInit == fx.hal.transferCount());
+
+  fx.hal.queuePacket(
+      makePacket(3, 0, makeRotationVector(1, 4096, 0, 0, 15872, 3, 0, 0)));
+  fx.sensor.update();
+  CHECK(fx.sensor.diagnostics().csTransactions > afterInit);
+  CHECK(fx.sensor.diagnostics().csTransactions == fx.hal.transferCount());
+}
+
 } // namespace
 
 int main() {
@@ -2534,6 +2554,7 @@ int main() {
       {"node_oversize_isolation", testNodeOversizeIsolation},
       {"node_single_writer", testNodeSingleWriterOverManyReports},
       {"node_recover_one_sensor", testNodeRecoverTouchesOneSensor},
+      {"sensor_spi_counters_mirrored", testSensorSpiCountersAreMirrored},
       {"node_validation_restart", testNodeValidationAndRestart},
       {"node_output_disabled", testNodeOutputDisabledByDefault},
   };

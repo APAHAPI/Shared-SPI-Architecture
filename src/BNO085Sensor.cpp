@@ -607,6 +607,12 @@ void Sensor::onResetComplete() {
 }
 
 void Sensor::mirrorStats() {
+  // One CS assertion per HAL transfer; the HAL owns the count, the sensor only
+  // reports it. Before this line the field was declared and printed but never
+  // written, so every diagnostics dump claimed zero SPI transactions even while
+  // it counted hundreds of SHTP packets (found on the bench 2026-12-05).
+  diag_.csTransactions = hal_.transferCount();
+
   const ShtpStats& s = shtp_.stats();
   diag_.shtpPackets = s.packets;
   diag_.shtpBytes = s.bytes;

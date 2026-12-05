@@ -2222,3 +2222,325 @@ $ git status --porcelain=v1
 No file was staged, committed, pushed, reset, checked out or restored. No wiring was
 changed, no part was ordered, no firmware was flashed, no serial port was opened.
 `build/` (logs, the library staging copy, the size probe that was deleted) is gitignored.
+---
+
+# Node-Path Physical Validation on the ESP32-S3 — 2026-12-05
+
+**Result: the Phase 2 `Node` path passed on the one physical BNO085.** Boot,
+identification, Rotation Vector grant, streaming, the node's single HELLO, the node's
+single frame sequence, 620 s at ~100 Hz, diagnostics and manual recovery were all
+observed on the board over COM11. No SPI error, no SHTP sequence gap, no SH-2 duplicate
+or gap, no recovery during the soak.
+
+This validates **one** sensor. Multi-sensor behaviour is still simulated only.
+
+## 1. Repository state
+
+| | |
+|---|---|
+| Initial HEAD | `f1d911b9ac661e243c40f3e9ba006e00cacba8ed` (`Add node-level multi-sensor scheduler`), branch `main` |
+| Initial `git status` | **clean** — no pre-existing user changes, nothing staged |
+| Final HEAD | unchanged, `f1d911b` |
+| Git operations | none: no add, commit, push, reset, checkout or restore |
+
+Final working tree:
+
+```
+ M README.md
+ M docs/API.md
+ M hardware_test_report.md
+ M output.md
+ M src/BNO085Sensor.cpp
+ M test/native/README.md
+ M test/native/mock_hal.h
+ M test/native/test_main.cpp
+?? examples/03_NodeSingleSensor/
+
+6 code/doc files changed, 48 insertions(+), 7 deletions(-)
+(+317 lines appended to hardware_test_report.md, +322 to output.md)
+```
+
+`hardware_test_report.md` and `output.md` are appended only (new sections; nothing above
+them was edited or removed). The six files below carry the defect fix, its regression
+test, the new bench sketch and the corrected counts.
+
+## 2. Hardware, port and wiring
+
+* ESP32-S3 (rev v0.2, 8 MB PSRAM), MAC `94:a9:90:d3:5a:b8`.
+* One BNO085: `part=10004148 build=6 fw=3.2.13`, reset cause 4.
+* **COM11 = `USB-Enhanced-SERIAL CH343`, `USB\VID_1A86&PID_55D3\5C4D028818`**, confirmed
+  by PnP name and hardware id before uploading. COM3 (Intel AMT) was not opened.
+* Verified pins, printed by the firmware itself at start:
+  `cs=10 int=9 rst=8 wake=14`, SPI mode 3 at 1 MHz, SCK 12 / MISO 13 / MOSI 11.
+* PS0/WAKE **GPIO14** is evidence-based, not assumed: `hardware_test_report.md` §13.2 and
+  its header record the Stage 2 bench with PS0/WAKE on GPIO14, and §9.3–9.4 establish
+  why PS0 cannot be tied HIGH. The HAL drives WAKE HIGH before NRST, so PS0/PS1 are HIGH
+  through reset and WAKE stays host-controlled.
+* No wiring was changed; the SPI clock was not raised.
+
+## 3. Baseline before changes
+
+| Check | Result |
+|---|---|
+| `cmd /c test\native\build_msvc.bat` | 93 cases, 1056 checks, 0 failures, PASS, exit 0 |
+| `01_SingleSensor` compile | 327 418 B (24 %), 24 648 B RAM, exit 0, no warnings |
+| `02_MultiSensorNode` compile | 329 310 B (25 %), 25 128 B RAM, exit 0, no warnings |
+
+These match `README.md` at this HEAD exactly. No discrepancy.
+
+## 4. Physical measurements
+
+**Boot (Test A).** ROM banner 0.001 s → `s0 begin` 1.014 s (after the host start byte) →
+reset pulse 1.014 s → 276-byte advertisement in one CS 1.109 s → reset-complete and
+product id 1.28 s → set-feature granted 10 000 µs → `streaming` 1.28 s → first quaternion
+~1.30 s. **≈0.27 s from `begin()` to Streaming**, ≈1.3 s from ROM boot to first report.
+`wake: INT after 573–861 us` on every host write: the WAKE path works through the node.
+
+**Streaming (Test B).** Text run: 20 consecutive reports, all finite, unit norm,
+`acc=unreliable` while stationary (no accuracy claim). Binary run, 35 s, decoded from
+the wire:
+
+```
+frames=3494 crc_bad=0   types: 0x01=3492, 0x12=1, 0x7F=1
+sequence: first=0 last=3493 gaps_or_repeats=0
+hello_frames=1  hello seq=0 ver=1 sensor_count=1 flags=0x0009 lib=0x0001
+init sensor=0 result=0 stage=5 part=0x0098A6B4 granted=10000us
+quaternion_frames=3492 sensor_ids=[0]  norm_outside_1pct=0 nonfinite=0
+tMeas span -> 99.82 Hz    consecutive_duplicate_device_seqs=0
+```
+
+**Soak (Test C), 620 s, one continuous run.** 61 639 reports (99.4 Hz), every 2 s window
+99.50–100.00 Hz. `csTransfers=59 759`, SPI errors 0, short/badChan/badFrag/oversize/
+seqGaps all 0, SH-2 timeouts/bad/unknown/duplicates/gaps all 0, recovery attempts 0,
+`deferred=0`, `budgetHits=0`, `maxUpdateUs=12 606 µs` (init worst case; 10–27 µs steady).
+Intervals: `dTmeas` 2.31–85.66 ms, avg 10.020 ms; the three ~85 ms gaps line up exactly
+with the three diagnostics dumps (~1.0 kB each ≈ 90 ms at 115200), which is a
+**harness serial-blocking artifact**, not sensor loss — the report counter never stopped
+and no sequence gap was recorded.
+
+**Recovery (Test D).** `r` → `recover s0 -> ok` → reset pulse → advertisement →
+reset-complete (epoch 3) → product id → granted 10 000 µs → streaming within ~0.6 s;
+`resets=2`, `recoverySuccesses=1`, `attempts` back to 0. No fault injection was done.
+
+## 5. Defect found and fixed
+
+On the bench every dump printed `csTransfers=0` while SHTP counted 29 818 packets.
+`Diagnostics::csTransactions` (and three sibling fields) were declared, printed, and
+never written. `Sensor::mirrorStats()` now copies `IHal::transferCount()`; the mock now
+counts CS assertions so a host test means the same thing as the board; regression test
+`sensor_spi_counters_mirrored` covers it. After the fix the board prints
+`csTransfers=784` against `shtp packets=782` — consistent, since writes also assert CS.
+
+`spiTransfers`, `transferBytes` and `busTimeouts` remain unpopulated (no reachable data
+source without an API change) and are now documented as unusable in `docs/API.md`.
+
+## 6. Host tests and builds after the fix
+
+| Check | Result |
+|---|---|
+| Native suite (MSVC 19.44.35229) | **94 cases, 1065 checks, 0 failures**, PASS |
+| `01_SingleSensor` | 327 454 B (24 %), 24 648 B (7 %), no warnings |
+| `02_MultiSensorNode` | 329 346 B (25 %), 25 128 B (7 %), no warnings |
+| `03_NodeSingleSensor` text | 332 550 B (25 %), 24 408 B (7 %), no warnings |
+| `03_NodeSingleSensor` binary | 343 162 B (26 %), 24 424 B (7 %), no warnings |
+| Uploads | 3 × `arduino-cli upload -p COM11`, all exit 0, "Hash of data verified" |
+
+## 7. Evidence classification
+
+| Behaviour | Status |
+|---|---|
+| Node → Manager → Sensor → HAL boot, product id, feature grant, Streaming | **Physically verified** |
+| Single node HELLO with `sensor_count=1` | **Physically verified** (decoded from the wire) |
+| One node-level frame sequence, no gaps/repeats over 3 494 frames | **Physically verified** |
+| Quaternion decode, finite, unit norm, sensor id 0 | **Physically verified** |
+| 100 Hz sustained 620 s, zero SPI/sequence errors | **Physically verified** |
+| Manual recovery of sensor 0 | **Physically verified** |
+| Diagnostics dump contents (`d`, `q`) | **Physically verified** |
+| `csTransactions` defect and fix | **Physically verified** after fix; **host-tested** regression |
+| Multi-sensor scheduling, fairness, isolation (1/2/5/12/16) | **Simulated** only |
+| Cross-sensor recovery isolation | **Not tested** physically (host-tested) |
+| Electrical faults, hot-plug, brown-out, mux hardware | **Not tested** |
+| Orientation accuracy | **Not tested** — `acc=unreliable` stationary; not an accuracy run |
+| `tMeas` as a precise interval/timing source | **Not tested / not supported** by these measurements |
+| `02_MultiSensorNode` 16-sensor table on hardware | **Compile-verified** only |
+
+## 8. Complete diff of modified files
+diff --git a/README.md b/README.md
+index cb85c77..f3e32d9 100644
+--- a/README.md
++++ b/README.md
+@@ -24,12 +24,12 @@ Kept deliberately granular. "Compiles" is not "works", and simulated is not phys
+ 
+ | Category | State |
+ | --- | --- |
+-| Implemented | HAL, shared SPI bus manager, per-instance SHTP transport, minimal SH-2 (product ID, reset, set/get feature, Rotation Vector), `Sensor` state machine with bounded automatic recovery, CRC-framed binary output with loss accounting, `Manager` (M1: ownership, validation, rollback) and `Node` (M2: bounded round-robin scheduler, node diagnostics, one output writer and one frame sequence), two examples, host test suite |
+-| Compiled | `esp32:esp32:esp32s3`, ESP32 Arduino core 3.3.12 (`--warnings all`): `01_SingleSensor` 327 418 B flash (24 %), 24 648 B static RAM (7 %); `02_MultiSensorNode` (16-sensor table) 329 310 B flash (25 %), 25 128 B static RAM (7 %) |
+-| Host-unit-tested | 93 cases / 1056 checks, 0 failures (MSVC 2022, `test/native`); `cl /analyze` 0 warnings |
++| Implemented | HAL, shared SPI bus manager, per-instance SHTP transport, minimal SH-2 (product ID, reset, set/get feature, Rotation Vector), `Sensor` state machine with bounded automatic recovery, CRC-framed binary output with loss accounting, `Manager` (M1: ownership, validation, rollback) and `Node` (M2: bounded round-robin scheduler, node diagnostics, one output writer and one frame sequence), three examples, host test suite |
++| Compiled | `esp32:esp32:esp32s3`, ESP32 Arduino core 3.3.12 (`--warnings all`): `01_SingleSensor` 327 454 B flash (24 %), 24 648 B static RAM (7 %); `02_MultiSensorNode` (16-sensor table) 329 346 B flash (25 %), 25 128 B static RAM (7 %); `03_NodeSingleSensor` (bench harness, one sensor) 332 550 B flash (25 %), 24 408 B static RAM (7 %) |
++| Host-unit-tested | 94 cases / 1065 checks, 0 failures (MSVC 2022, `test/native`); `cl /analyze` 0 warnings |
+ | Simulated | Mock-HAL models CS assertion/deassertion, transaction boundaries and an optional advancing clock. Node tests run 1, 2, 5, 12 and 16 mock sensors: deterministic rotation, budget deferral, stuck-INT fairness, cross-sensor feature-response isolation, malformed/oversize/bus-fault isolation, per-sensor recovery. **Simulated timing is not physical timing** |
+-| Physically tested | **One sensor only.** Stages 1–2 with the continuous-CS read fix: ESP32-S3 + Adafruit BNO085 on COM11 (CH343 UART bridge), SPI mode 3 @ 1 MHz. Boot after reset **93.9 ms**; the **276 B channel-0 advertisement** (272-byte payload) is read in **one CS assertion**; `oversize=0`, `badFrag=0`, `seqGaps=0`; 0 bus errors, 0 lock timeouts. That run predates the `Node` code; the `Node` path has not been run on hardware at all |
+-| Not physically tested | Product ID / Rotation Vector / streaming on the current code path, and **every multi-sensor scenario**. 2, 5, 12 and 16 physical BNO085s have never been connected |
++| Physically tested | **One sensor only.** Two separate runs, both ESP32-S3 + one BNO085 on COM11 (CH343 UART bridge), SPI mode 3 @ 1 MHz. (a) *Sensor path*, Stages 1–2 with the continuous-CS read fix: boot after reset **93.9 ms**, the **276 B channel-0 advertisement** (272-byte payload) read in **one CS assertion**, `oversize=0 badFrag=0 seqGaps=0`, 0 bus errors. (b) *Node path*, 2026-12-05 (`examples/03_NodeSingleSensor`, HEAD `f1d911b`): `begin()` → Streaming in **~0.27 s**, one node HELLO with `sensor_count=1`, one frame sequence 0→3493 with **zero gaps**, 3 494 frames / 0 CRC errors, **99.8 Hz** decoded, and a **620 s soak** at 99.4 Hz with 0 SPI errors and 0 recovery. Multi-sensor operation remains simulated |
++| Not physically tested | **Every multi-sensor scenario**: 2, 5, 12 and 16 physical BNO085s have never been connected. Cross-sensor recovery isolation, mux / INT-aggregation hardware, electrical faults and hot-plug are unproven; orientation accuracy was not measured (`acc=unreliable` was stationary) |
+ | Open hardware decisions | SPI multiplexer part/topology, INT aggregation, WAKE and NRST routing, and power/ground distribution for the modular harness are **not yet specified**; the software models per-sensor CS (or a mux channel selected by the same call) and does not assume one GPIO per sensor in the protocol layer |
+ 
+ Not yet physically tested: product ID retrieval, Rotation Vector configuration at
+diff --git a/docs/API.md b/docs/API.md
+index 32f5212..7097e2a 100644
+--- a/docs/API.md
++++ b/docs/API.md
+@@ -266,6 +266,13 @@ struct Diagnostics {
+ };
+ ```
+ 
++`csTransactions` is the HAL's count of CS-asserted transactions — one per transfer,
++including continuous-CS reads — copied on every `update()`. `spiTransfers`,
++`transferBytes` and `busTimeouts` are declared for a future bus layer and are **not
++populated in 0.1**: they read 0 and must not be used as evidence of bus activity. Use
++`shtpPackets`/`shtpBytes` for SHTP traffic, `csTransactions` for bus transactions and
++`spiErrors` for bus failures.
++
+ `missedReports` counts `reportSeq` gaps; `duplicates` counts retransmissions detected
+ by an unchanged sequence **and** an unchanged `tMeasUs` (the BNO085 retries when the
+ host exceeds its ~10 ms host-response window). `framesDropped` is the sum of
+diff --git a/src/BNO085Sensor.cpp b/src/BNO085Sensor.cpp
+index f26d7a3..f38bc15 100644
+--- a/src/BNO085Sensor.cpp
++++ b/src/BNO085Sensor.cpp
+@@ -607,6 +607,12 @@ void Sensor::onResetComplete() {
+ }
+ 
+ void Sensor::mirrorStats() {
++  // One CS assertion per HAL transfer; the HAL owns the count, the sensor only
++  // reports it. Before this line the field was declared and printed but never
++  // written, so every diagnostics dump claimed zero SPI transactions even while
++  // it counted hundreds of SHTP packets (found on the bench 2026-12-05).
++  diag_.csTransactions = hal_.transferCount();
++
+   const ShtpStats& s = shtp_.stats();
+   diag_.shtpPackets = s.packets;
+   diag_.shtpBytes = s.bytes;
+diff --git a/test/native/README.md b/test/native/README.md
+index b9909e8..ce7faf3 100644
+--- a/test/native/README.md
++++ b/test/native/README.md
+@@ -66,7 +66,11 @@ sh test/native/build_gcc.sh
+ 
+ Both print `RESULT: PASS` and exit non-zero on failure.
+ 
+-The current suite is **93 cases / 1056 checks, 0 failures** (MSVC 2022 run, 2026-12-04).
++The current suite is **94 cases / 1065 checks, 0 failures** (MSVC 2022 run, 2026-12-05).
++
++`MockHal::transferCount()` returns the number of CS assertions, matching the ESP32
++HAL's definition, so a diagnostics assertion made in a host test means the same thing
++it does on the board. It previously counted one-shot transfers only.
+ Add cases rather than trimming them when extending coverage.
+ 
+ Node-mode scheduling tests set `MockHal::autoAdvanceUsPerTransfer` so a pass consumes a
+diff --git a/test/native/mock_hal.h b/test/native/mock_hal.h
+index 2bc0000..6724f74 100644
+--- a/test/native/mock_hal.h
++++ b/test/native/mock_hal.h
+@@ -195,7 +195,10 @@ class MockHal : public bno085::IHal {
+   bool prepareWrite() override { return true; }
+   void pulseReset() override { ++resets; }
+   uint32_t timeUs() override { return clockUs; }
+-  uint32_t transferCount() const override { return transferCalls; }
++  // IHal::transferCount is documented as CS-asserted transactions, and the ESP32
++  // HAL counts both one-shot transfers and continuous-CS reads. Counting only
++  // transfer() here made a read-only stream look like zero bus activity.
++  uint32_t transferCount() const override { return csAssertions; }
+ 
+   void advance(uint32_t deltaUs) { clockUs += deltaUs; }
+ 
+diff --git a/test/native/test_main.cpp b/test/native/test_main.cpp
+index b92f2c3..a6bce0f 100644
+--- a/test/native/test_main.cpp
++++ b/test/native/test_main.cpp
+@@ -2432,6 +2432,26 @@ void testNodeOutputDisabledByDefault() {
+   CHECK(node.diagnostics().framesSuppressed == 0);
+ }
+ 
++// Bench 2026-12-05: every diagnostics dump reported csTransfers=0 while SHTP
++// counted hundreds of packets, because nothing copied IHal::transferCount().
++void testSensorSpiCountersAreMirrored() {
++  SensorFixture fx;
++  CHECK(fx.sensor.begin(fx.manager, fx.config, 0).ok());
++  CHECK(fx.sensor.diagnostics().csTransactions == 0);
++
++  finishBootToStreaming(fx);
++  const uint32_t afterInit = fx.sensor.diagnostics().csTransactions;
++  CHECK(afterInit > 0);
++  // The sensor must report the HAL's count, not a second, drifting one.
++  CHECK(afterInit == fx.hal.transferCount());
++
++  fx.hal.queuePacket(
++      makePacket(3, 0, makeRotationVector(1, 4096, 0, 0, 15872, 3, 0, 0)));
++  fx.sensor.update();
++  CHECK(fx.sensor.diagnostics().csTransactions > afterInit);
++  CHECK(fx.sensor.diagnostics().csTransactions == fx.hal.transferCount());
++}
++
+ } // namespace
+ 
+ int main() {
+@@ -2534,6 +2554,7 @@ int main() {
+       {"node_oversize_isolation", testNodeOversizeIsolation},
+       {"node_single_writer", testNodeSingleWriterOverManyReports},
+       {"node_recover_one_sensor", testNodeRecoverTouchesOneSensor},
++      {"sensor_spi_counters_mirrored", testSensorSpiCountersAreMirrored},
+       {"node_validation_restart", testNodeValidationAndRestart},
+       {"node_output_disabled", testNodeOutputDisabledByDefault},
+   };
+```
+
+## 9. The added file
+
+`examples/03_NodeSingleSensor/03_NodeSingleSensor.ino` (new, untracked) is the bench
+harness. It is the same Node path as `02_MultiSensorNode` with a one-entry table, so no
+production source was altered to run the test:
+
+* one `ManagerConfig`, one `SensorConfig`, one `SpiBusManager`, one `Node`;
+* sensor 0 = CS 10 / INT 9 / RST 8 / WAKE 14, 10 000 µs, 1 MHz, mode 3;
+* `serviceBudgetUs = 4000`, `maxTransfersPerVisit = 3`;
+* `BTEST_BINARY=0`: Info logging, per-report quaternion lines (first 20), 2 s statistics,
+  commands `d` (node + sensor diagnostics), `q`, `r`, `v`, `h`;
+* `BTEST_BINARY=1`: logging off, node binary output on, for host decoding;
+* boot waits up to 15 s for one host byte so a capture started after the upload reset
+  still records the whole bring-up.
+
+The full file is in the working tree; it is a self-contained Arduino sketch (~380 lines)
+and is not reproduced here to keep this report readable. Its compile flags and results
+are in §6, and the exact text it printed is quoted in §4 and in
+`hardware_test_report.md` §15.
+
+## 10. Remaining blockers and open items
+
+1. **No second BNO085.** Multi-sensor behaviour, mux selection, INT aggregation and
+   per-sensor recovery isolation remain simulated. This is the dominant gap.
+2. **Three diagnostics fields are dead.** `spiTransfers`, `transferBytes` and
+   `busTimeouts` have no data source reachable from `Sensor`; documented, not fixed.
+3. **Serial blocking skews timing statistics.** A ~1 kB diagnostics dump blocks the loop
+   ~90 ms at 115200 baud, which is longer than the 75 ms silence window. Any future
+   timing analysis must either raise the baud rate, print a single compact line, or use
+   the binary stream.
+4. **`tMeas` jitter.** Interval minima of ~2.3 ms against 10 ms nominal (with no lost
+   reports) mean `tMeas` is a coarse transport figure, as `ARCHITECTURE.md` already says.
+   It was not fixed and must not be used as a precise timing source.
+5. **No electrical fault injection** was performed, so physical recovery from a bus or
+   power fault is unproven.
+
+## 11. What was and was not independently checked
+
+Every number above came from a command run in this session against the checked-out tree
+and the board on COM11: the native suite, four compiles, three uploads, four captures
+(boot, binary decode, 620 s soak, recovery) and the Git queries. The serial logs are in
+`build/` (`phys_t_boot2.log`, `phys_b_raw.bin` + decode output, `phys_soak2.log`,
+`phys_t_recover2.log`), and `build/` is gitignored.
+
+Nothing here was fabricated or inferred from earlier reports: the 85 ms interval and the
+silence warnings are reported as measured, with the harness-side explanation shown to
+fit the timing (three dumps, three warnings, each immediately after its dump). Orientation
+accuracy was not measured and is not claimed.

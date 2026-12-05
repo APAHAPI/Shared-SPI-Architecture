@@ -772,3 +772,320 @@ arduino-cli compile --fqbn esp32:esp32:esp32s3 --library . --build-path build\st
 arduino-cli upload -p COM11 --fqbn esp32:esp32:esp32s3 --input-dir build\stage2-af examples\01_SingleSensor
 powershell -ExecutionPolicy Bypass -File %TEMP%\opencode\serial_capture.ps1 -Port COM11 -Baud 115200 -Seconds 18 -Out build\stage2\serial_stage2_af.log -SendSchedule "12.0|d;13.0|q" -Reset
 ```
+---
+
+## 15. Node-path physical validation — 2026-12-05 (HEAD `f1d911b`)
+
+This section is new and does not replace anything above it. Sections 1–14 are the
+Stage 1 / Stage 2 record for the **single-sensor `Sensor` path**. This section tests a
+different code path — the Phase 2 `Node` → `Manager` → `Sensor` → HAL/SHTP/SH-2 stack —
+on the same board with the one physically connected BNO085.
+
+### 15.1 Scope and evidence categories
+
+| Category | Meaning here |
+|---|---|
+| **Physically verified** | Directly observed on the ESP32-S3 and BNO085 over COM11 |
+| **Host-tested** | Native suite on the PC (`test/native`, MSVC) |
+| **Compile-verified** | Built for `esp32:esp32:esp32s3`, not executed |
+| **Simulated** | Mock-HAL results, including all multi-sensor results |
+| **Not tested** | No valid evidence |
+
+One physical sensor exists on this bench. **Nothing here validates two or more
+physical BNO085 devices.**
+
+### 15.2 Hardware and port
+
+| Item | Value |
+|---|---|
+| Board | ESP32-S3 (QFN56, rev v0.2, 8 MB PSRAM), MAC `94:a9:90:d3:5a:b8` |
+| Sensor | One BNO085, SPI, `part=10004148 build=6 fw=3.2.13` |
+| Port | **COM11**, `USB-Enhanced-SERIAL CH343`, `USB\VID_1A86&PID_55D3\5C4D028818`, status OK |
+| Other ports | COM3 only (Intel AMT SOL, unrelated, not opened) |
+| Baud | 115200, 8N1 |
+| Toolchain | arduino-cli 1.6.0, ESP32 Arduino core 3.3.12, FQBN `esp32:esp32:esp32s3`; host suite MSVC 19.44.35229 (x64) |
+
+COM11 was confirmed by PnP name **and** hardware ID before any upload. No other serial
+device was touched.
+
+### 15.3 Verified pin configuration (no wiring was changed)
+
+`examples/03_NodeSingleSensor` uses exactly the Stage 2 bench assignment, and the boot
+log prints what the sensor was actually started with:
+
+```
+[I] s0 begin cs=10 int=9 rst=8 wake=14 rate=10000us
+```
+
+| Signal | GPIO | Source of the assignment |
+|---|---|---|
+| SCK | 12 | Stage 2 report §13.2, `examples/01_SingleSensor` |
+| MISO | 13 | same |
+| MOSI | 11 | same |
+| CS | 10 | same |
+| INT (H_INTN) | 9 | same |
+| RST (NRST) | 8 | same |
+| **PS0/WAKE** | **14** | Stage 2 report header and §13.2: "PS0/WAKE on GPIO14" |
+
+The WAKE pin is not assumed: this bench record already established that PS0 must be on a
+GPIO (tied HIGH blocks host writes when the hub is idle, §9.3–9.4), and GPIO14 is the
+wire that produced the Stage 2 pass. The HAL drives WAKE HIGH before the NRST pulse, so
+PS0/PS1 are HIGH through reset (SPI mode selected) and WAKE remains host-controlled
+afterwards. SPI mode 3 and 1 MHz are set by `SpiBusManager`; the clock was not raised.
+
+### 15.4 Baseline before any change
+
+| Check | Command | Result |
+|---|---|---|
+| Host suite | `cmd /c test\native\build_msvc.bat` | `93 cases`, `1056 checks, 0 failures`, `RESULT: PASS`, exit 0 |
+| `01_SingleSensor` | `arduino-cli compile --fqbn esp32:esp32:esp32s3` | 327 418 B flash (24 %), 24 648 B RAM, exit 0, no warnings |
+| `02_MultiSensorNode` | same | 329 310 B flash (25 %), 25 128 B RAM, exit 0, no warnings |
+
+Both figures match the values recorded in `README.md` at this HEAD. No discrepancy.
+
+### 15.5 Harness
+
+`examples/03_NodeSingleSensor` is new. It is the same Node path as
+`02_MultiSensorNode` with a one-entry table, so the stack under test is unchanged:
+one `Manager`, one `Node`, one shared `SpiBusManager`, one node-owned `BinaryEncoder`,
+one frame sequence.
+
+Two compile-time modes, because text logs and binary frames cannot share one UART:
+
+* `BTEST_BINARY=0` (default) — Info logging, per-report quaternion lines, on-demand
+  diagnostics (`d`), manual recovery (`r`), latest quaternion (`q`), verbose toggle
+  (`v`).
+* `BTEST_BINARY=1` — logging off, node binary output on, for host-side decoding of the
+  single HELLO and the frame sequence.
+
+Boot waits up to 15 s for one host byte, so a capture opened after the upload reset still
+records the entire bring-up.
+
+### 15.6 Test A — boot and initialization (physically verified)
+
+Fresh boot, arrival times measured on the host from the port-open, device timeline from
+the log:
+
+| Event | Time |
+|---|---|
+| ROM banner (`rst:0x1 POWERON`) | 0.001 s |
+| Sketch banner | 0.269 s |
+| `s0 begin cs=10 int=9 rst=8 wake=14` | 1.014 s (after the host start byte) |
+| `reset pulse on pin 8 (attempt 0)` | 1.014 s |
+| `advertisement payload=272 transfer=276` | 1.109 s |
+| `reset complete (epoch 1)` | 1.28 s |
+| `product id part=10004148 build=6 fw=3.2.13 resetCause=4` | 1.28 s |
+| `set feature 0x05 @ 10000 us` → `granted interval 10000 us` | 1.28 s |
+| `streaming at 10000us (requested 10000us)` | 1.28 s |
+| First quaternion frame | ~1.30 s |
+
+So: **~0.27 s from `begin()` to Streaming, ~1.3 s from ROM boot to the first report.**
+The 276-byte channel-0 advertisement is still read in one CS assertion, and the
+`wake: INT after 573–861 us` lines show the WAKE path working on the Node path too.
+
+Initialization results: product `0x0098A6B4`, firmware 3.2.13, reset cause 4, granted
+interval exactly 10000 us (the request), `initStage=5` (`StageStream`), `state=streaming`.
+
+### 15.7 Test B — Rotation Vector streaming
+
+Text run (20 consecutive reports logged):
+
+```
+RV #1  seq=0   acc=unreliable q=0.93817 -0.00604 -0.00031 -0.34607 norm=1.0000 tMeas=1218458  dt=3800us
+RV #2  seq=1   ... norm=1.0000
+...
+RV #20 seq=19  ... norm=1.0000
+```
+
+* All four components finite for every report printed; `norm` 1.0000 in every sample.
+* Not permanently zero: over the whole soak `allZero=0`, `nonFinite=0`,
+  `norm=1.0000..1.0000`.
+* `acc=unreliable` throughout, as in the Stage 2 stationary run. **No orientation
+  accuracy is claimed** — only that the quaternions are well-formed and unit norm.
+* Sensor identity: every binary frame carried `sensor_id=0`; no other id appeared.
+
+Binary run, 35 s, decoded from the wire (3 494 frames):
+
+```
+bytes=118804 junk_bytes_skipped=30 frames=3494 crc_bad=0
+types: 0x01=3492, 0x12=1, 0x7F=1
+sequence: first=0 last=3493 gaps_or_repeats=0
+hello_frames=1
+  hello seq=0 ver=1 sensor_count=1 flags=0x0009 tBootUs=208970 lib=0x0001
+  init sensor=0 result=0 stage=5 fw=3.2.13 part=0x0098A6B4 granted=10000us
+quaternion_frames=3492 sensor_ids=[0]
+quaternion norm_outside_1pct=0 nonfinite=0
+tMeas span=34974069us for 3491 intervals -> 99.82 Hz
+consecutive_duplicate_device_seqs=0
+```
+
+This is the node-output claim proved on hardware, not in mocks: **one** HELLO with the
+real sensor count, **one** node-level sequence advancing by exactly 1 across all frame
+types, zero CRC failures, zero duplicate device sequences, no frame from any other
+sensor id. The 30 skipped bytes are the ESP32 ROM banner before the first frame.
+
+Timestamps: `tHostUs` is the polled observation time (no ISR), `tMeasUs` the SH-2
+reconstructed measurement time; `dt = tHost − tMeas` was 2.1–3.8 ms during bring-up.
+Host-observed intervals are in §15.8; they are transport observations, not sensor
+latency.
+
+### 15.8 Test C — sustained operation (620 s, physically verified)
+
+Single continuous run, 115200 baud, statistics printed every 2 s and diagnostics at
+40 s / 300 s / 600 s:
+
+| Counter | Value at 600 s |
+|---|---|
+| Reports decoded | 59 761 |
+| Reports at end of capture (618 s) | 61 639 → **99.4 Hz average** |
+| 2 s-window rate | 99.50–100.00 Hz, every window |
+| SPI transactions (`csTransfers`) | 59 759 |
+| SPI errors | 0 |
+| Bus lock timeouts | 0 (field not populated, see 15.10) |
+| SHTP packets / bytes | 59 757 / 1 374 812 |
+| short / badChan / badFrag / oversize / seqGaps | 0 / 0 / 0 / 0 / 0 |
+| SH-2 timeouts / bad responses / unknown / duplicates / gaps | 0 / 0 / 0 / 0 / 0 |
+| Feature-configuration timeouts | 0 |
+| Recovery attempts | 0 |
+| Resets | 1 (the boot reset) |
+| Node passes / served / deferred / budget hits | 34 819 692 / same / 0 / 0 |
+| `maxUpdateUs` | 12 606 µs (init-time worst case; steady-state 10–27 µs) |
+| Output frames | 0 written (text mode: output deliberately disabled) |
+| Interval stats | `dTmeas` min 2.31 ms, max 85.66 ms, avg 10.020 ms; `dThost` min 0.29 ms, max 85.95 ms; out-of-range 2 of 59 748 |
+
+The node scheduler never deferred a pass with one sensor: `deferred=0`,
+`budgetHits=0`, `stuckObservations=3` (stuck INT observed but bounded, never blocking).
+
+**The 85 ms intervals and the three `s0 error no-reports (silence)` warnings are a
+harness artifact, not sensor behaviour.** Each diagnostics dump is ~1.0 kB; at 115200
+baud that blocks the loop ~90 ms, longer than the 75 ms report-silence window. There
+were exactly three dumps and exactly three warnings, each arriving immediately after the
+dump (arrival timeline: dump at 600.011 s, warning next). Reports never stopped: the
+counter kept advancing at 100 Hz and `sequenceGaps`/`missedReports` stayed 0.
+
+The large `dTmeas` spread (min 2.3 ms vs max 85 ms) is the same artifact plus SH-2
+timebase re-anchoring; it is a timestamp-domain observation, not lost data. **`tMeas` is
+not a precise interval measure at this jitter** and must not be used as one.
+
+### 15.9 Test D — diagnostics and manual recovery (physically verified)
+
+`d` prints node and per-sensor diagnostics; `q` the latest quaternion; `v` toggles
+per-report lines; `h` help; `r` recovers sensor 0 only. A manual recovery on the running
+board:
+
+```
+[W] s0 recover attempt 1/5 in 250ms (manual)
+recover s0 -> ok
+state=recovering ...
+[I] s0 reset pulse on pin 8 (attempt 1)
+[I] advertisement payload=272 transfer=276
+[I] s0 reset complete (epoch 3)
+[I] s0 product id part=10004148 build=6 fw=3.2.13 resetCause=4
+[I] s0 report 0x05 granted interval 10000 us
+[I] s0 streaming at 10000us
+```
+
+`resets=2`, `recoverySuccesses=1`, `recoveryAttempts=0`, `terminal=0`; the board was
+back at 100 Hz within ~0.6 s. Only sensor 0 exists, so cross-sensor isolation during
+recovery remains **not tested physically** (it is host-tested).
+
+No fault injection was performed: no wire was pulled, no pin shorted, no power
+interrupted. Recovery from real electrical faults is **not tested**.
+
+### 15.10 Defect found and fixed during this task
+
+**Finding.** Every diagnostics dump on hardware reported `csTransfers=0` while SHTP
+counted tens of thousands of packets:
+
+```
+shtp packets=29818 tx=2 bytes=686145 errors=0
+```
+
+**Cause.** `Diagnostics::csTransactions`, `spiTransfers`, `busTimeouts` and
+`transferBytes` are declared and printed but were never written. The earlier audit
+already recorded this (`output.md` §"Location: src/BNO085Types.h:211-215"); the bench
+made it visible.
+
+**Fix (smallest justified).** `Sensor::mirrorStats()` now copies
+`IHal::transferCount()` — one CS-asserted transaction per transfer, including
+continuous-CS reads — into `csTransactions`. No API change, no behaviour change:
+`transferCount()` was already part of `IHal` and implemented by the ESP32 HAL.
+
+**Test fidelity fix.** `MockHal::transferCount()` returned the count of *one-shot
+transfers only*, which excludes every continuous-CS read; it now returns `csAssertions`,
+matching the interface documentation and the ESP32 HAL. Without this the regression test
+could not represent the board.
+
+**Regression test.** `sensor_spi_counters_mirrored` asserts the counter starts at 0,
+grows with traffic, and always equals `IHal::transferCount()`.
+
+**On-hardware confirmation** after the fix:
+
+```
+resets=1 resetPulses=1 ints=780 spuriousInt=0 csTransfers=784
+shtp packets=782 tx=2 bytes=18242 errors=0
+```
+
+`spiTransfers`, `transferBytes` and `busTimeouts` are still **not populated** — they have
+no data source in this build (`SpiBusManager::lockTimeouts()`/`busErrors()` are not
+reachable from `Sensor` without an API change). They are now documented as unusable in
+`docs/API.md`; wiring them is a separate, larger change and was deliberately not done
+here.
+
+### 15.11 Observations that are not defects
+
+* `maxUpdateUs ≈ 12.6 ms` is the init-time worst case (advertisement + product response
+  reads inside one visit); steady-state passes are 10–27 µs.
+* `lastError=no-reports` persists after a transient silence warning even though the
+  sensor returned to Streaming; the field records the last error, so this is expected.
+  The warnings themselves are the serial-blocking artifact of §15.8.
+* `acc=unreliable` while stationary matches Stage 2; accuracy was not evaluated.
+
+### 15.12 Not tested
+
+* Two or more physical sensors — no second BNO085 exists.
+* Electrical fault injection, hot-plug, brown-out, mux/INT-aggregation hardware.
+* Physical recovery isolation between sensors (host-tested only).
+* `tMeas` accuracy as a timing source (see §15.8).
+* Binary mode over a long soak (the binary pass was 35 s; the soak was text mode).
+
+### 15.13 Commands (all executed)
+
+```
+cmd /c test\native\build_msvc.bat
+
+arduino-cli compile --fqbn esp32:esp32:esp32s3 --warnings all \
+    --libraries build/libs --build-path build/re_03_NodeSingleSensor examples/03_NodeSingleSensor
+arduino-cli compile --fqbn esp32:esp32:esp32s3 --warnings all \
+    --libraries build/libs --build-path build/re_03b \
+    --build-property "build.extra_flags=-DBTEST_BINARY=1" examples/03_NodeSingleSensor
+
+arduino-cli upload -p COM11 --fqbn esp32:esp32:esp32s3 \
+    --input-dir build/re_03_NodeSingleSensor examples/03_NodeSingleSensor
+arduino-cli upload -p COM11 --fqbn esp32:esp32:esp32s3 \
+    --input-dir build/re_03b examples/03_NodeSingleSensor
+```
+
+Capture and decode scripts live in `build/` (gitignored): `phys_capture.py` records
+raw bytes with arrival timestamps, `phys_decode.py` parses the v1 frame format and
+re-checks CRC-16/CCITT-FALSE (self-test `0x29B1`).
+
+Build results after the fix:
+
+| Sketch | Flash | Static RAM | Warnings |
+|---|---|---|---|
+| `01_SingleSensor` | 327 454 B (24 %) | 24 648 B (7 %) | none |
+| `02_MultiSensorNode` | 329 346 B (25 %) | 25 128 B (7 %) | none |
+| `03_NodeSingleSensor` (text) | 332 550 B (25 %) | 24 408 B (7 %) | none |
+| `03_NodeSingleSensor` (binary) | 343 162 B (26 %) | 24 424 B (7 %) | none |
+
+Host suite after the fix: **94 cases, 1065 checks, 0 failures**, `RESULT: PASS`.
+
+### 15.14 Verdict
+
+**The Phase 2 `Node` path works on the one physical BNO085.** Boot, identification,
+feature grant, streaming, node-level single HELLO, node-level single frame sequence,
+sustained 100 Hz operation for 620 s, diagnostics and manual recovery were all observed
+on the ESP32-S3 over COM11 with zero SPI errors or sequence gaps.
+
+The multi-sensor portion of the design remains **simulated only**.

@@ -266,6 +266,13 @@ struct Diagnostics {
 };
 ```
 
+`csTransactions` is the HAL's count of CS-asserted transactions — one per transfer,
+including continuous-CS reads — copied on every `update()`. `spiTransfers`,
+`transferBytes` and `busTimeouts` are declared for a future bus layer and are **not
+populated in 0.1**: they read 0 and must not be used as evidence of bus activity. Use
+`shtpPackets`/`shtpBytes` for SHTP traffic, `csTransactions` for bus transactions and
+`spiErrors` for bus failures.
+
 `missedReports` counts `reportSeq` gaps; `duplicates` counts retransmissions detected
 by an unchanged sequence **and** an unchanged `tMeasUs` (the BNO085 retries when the
 host exceeds its ~10 ms host-response window). `framesDropped` is the sum of

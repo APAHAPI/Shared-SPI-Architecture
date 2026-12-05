@@ -195,7 +195,10 @@ class MockHal : public bno085::IHal {
   bool prepareWrite() override { return true; }
   void pulseReset() override { ++resets; }
   uint32_t timeUs() override { return clockUs; }
-  uint32_t transferCount() const override { return transferCalls; }
+  // IHal::transferCount is documented as CS-asserted transactions, and the ESP32
+  // HAL counts both one-shot transfers and continuous-CS reads. Counting only
+  // transfer() here made a read-only stream look like zero bus activity.
+  uint32_t transferCount() const override { return csAssertions; }
 
   void advance(uint32_t deltaUs) { clockUs += deltaUs; }
 

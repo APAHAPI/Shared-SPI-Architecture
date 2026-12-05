@@ -66,7 +66,11 @@ sh test/native/build_gcc.sh
 
 Both print `RESULT: PASS` and exit non-zero on failure.
 
-The current suite is **93 cases / 1056 checks, 0 failures** (MSVC 2022 run, 2026-12-04).
+The current suite is **94 cases / 1065 checks, 0 failures** (MSVC 2022 run, 2026-12-05).
+
+`MockHal::transferCount()` returns the number of CS assertions, matching the ESP32
+HAL's definition, so a diagnostics assertion made in a host test means the same thing
+it does on the board. It previously counted one-shot transfers only.
 Add cases rather than trimming them when extending coverage.
 
 Node-mode scheduling tests set `MockHal::autoAdvanceUsPerTransfer` so a pass consumes a
