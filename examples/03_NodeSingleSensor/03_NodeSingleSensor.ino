@@ -116,6 +116,7 @@ void printDiagnostics() {
     if (s == nullptr) continue;
     const bno085::Diagnostics& d = s->diagnostics();
     Serial.printf("--- s%u ---\n", static_cast<unsigned>(i));
+    Serial.printf("report=%s\n", bno085::reportName(d.primaryReport));
     Serial.printf("state=%s lastError=%s stage=%u index=%u\n",
                   bno085::stateName(d.state), bno085::errorName(d.lastError),
                   static_cast<unsigned>(d.initStage),
@@ -192,10 +193,12 @@ void printQuaternion() {
     Serial.println("no quaternion yet");
     return;
   }
-  Serial.printf("q w=%.6f x=%.6f y=%.6f z=%.6f acc=%s seq=%u tMeas=%lu tHost=%lu\n",
+  // Component order is (w, x, y, z); the binary frame carries x,y,z,w.
+  Serial.printf("q w=%.6f x=%.6f y=%.6f z=%.6f acc=%s src=%s seq=%u tMeas=%lu tHost=%lu\n",
                 static_cast<double>(lastQ.w), static_cast<double>(lastQ.x),
                 static_cast<double>(lastQ.y), static_cast<double>(lastQ.z),
                 bno085::accuracyName(lastQ.accuracy),
+                bno085::reportName(lastQ.source),
                 static_cast<unsigned>(lastQ.seq),
                 static_cast<unsigned long>(lastQ.tMeasUs),
                 static_cast<unsigned long>(lastQ.tHostUs));
@@ -335,7 +338,7 @@ void loop() {
 
     if (verbose && totalReports <= 20) {
       const int32_t dt = bno085::timeDeltaUs(q.tHostUs, q.tMeasUs);
-      Serial.printf("RV #%lu seq=%u acc=%-10s q=%.5f %.5f %.5f %.5f norm=%.4f tMeas=%lu dt=%ldus\n",
+      Serial.printf("RV #%lu seq=%u acc=%-10s q=%.5f %.5f %.5f %.5f (w x y z) norm=%.4f tMeas=%lu dt=%ldus\n",
                     static_cast<unsigned long>(totalReports),
                     static_cast<unsigned>(q.seq),
                     bno085::accuracyName(q.accuracy),

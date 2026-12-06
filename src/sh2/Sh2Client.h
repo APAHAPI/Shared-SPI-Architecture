@@ -91,6 +91,13 @@ class Sh2Client {
   void handleReports(const uint8_t* payload, uint16_t len, uint32_t tUs);
   void handleRotationVector(const uint8_t* report, uint8_t length, uint32_t tUs,
                             int64_t referenceDeltaTicks);
+  void handleGameRotationVector(const uint8_t* report, uint8_t length,
+                                uint32_t tUs, int64_t referenceDeltaTicks);
+  // Shared tail of both orientation decoders: timing, epoch, duplicate/gap
+  // accounting and delivery. `q` carries the components and its source.
+  void publishQuaternion(Quaternion& q, uint8_t reportSequence, uint8_t status,
+                         uint16_t delayTicks, uint32_t tUs,
+                         int64_t referenceDeltaTicks);
   void handleProdId(const uint8_t* report);
   void handleCommandResponse(const uint8_t* report);
   void handleGetFeatureResponse(const uint8_t* report);

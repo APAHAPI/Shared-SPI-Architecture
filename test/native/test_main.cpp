@@ -102,6 +102,25 @@ std::vector<uint8_t> makeRotationVector(uint8_t sequence, int16_t i, int16_t j,
   return r;
 }
 
+// Game rotation vector report (ID 0x08, 12 bytes, no accuracy word).
+std::vector<uint8_t> makeGameRotationVector(uint8_t sequence, int16_t i,
+                                            int16_t j, int16_t k, int16_t real,
+                                            uint8_t accuracy,
+                                            uint16_t delayTicks) {
+  std::vector<uint8_t> r(12, 0);
+  r[0] = 0x08;
+  r[1] = sequence;
+  const uint8_t delayHigh = static_cast<uint8_t>((delayTicks >> 8) & 0x3F);
+  r[2] = static_cast<uint8_t>((accuracy & 0x03) |
+                              static_cast<uint8_t>(delayHigh << 2));
+  r[3] = static_cast<uint8_t>(delayTicks & 0xFF);
+  put16(r, 4, static_cast<uint16_t>(i));
+  put16(r, 6, static_cast<uint16_t>(j));
+  put16(r, 8, static_cast<uint16_t>(k));
+  put16(r, 10, static_cast<uint16_t>(real));
+  return r;
+}
+
 // SH-2 timestamp report (0xFB base reference or 0xFA rebase, 5 bytes).
 std::vector<uint8_t> makeTimestampReport(uint8_t reportId, uint32_t ticks) {
   std::vector<uint8_t> r(5, 0);
@@ -887,6 +906,132 @@ void testSh2RotationVectorDecode() {
   CHECK(q.source == bno085::Report::RotationVector);
 }
 
+void testSh2GameRotationVectorDecode() {
+  Sh2Fixture fx;
+  // 90 degrees about the sensor Z axis: k = real = 16384 / sqrt(2) = 11585.
+  const std::vector<uint8_t> report =
+      makeGameRotationVector(9, 0, 0, 11585, 11585, 0, 0);
+  fx.sh2.handlePayload(3, report.data(),
+                       static_cast<uint16_t>(report.size()), 50000);
+
+  CHECK(fx.quaternionCalls == 1);
+  const bno085::Quaternion& q = fx.lastQuaternion;
+  CHECK(q.valid);
+  CHECK(q.source == bno085::Report::GameRotationVector);
+  CHECK(q.rawX == 0);
+  CHECK(q.rawZ == 11585);
+  CHECK(q.rawW == 11585);
+  CHECK(nearly(q.z, 11585.0f / 16384.0f));
+  CHECK(nearly(q.w, 11585.0f / 16384.0f));
+  // GRV carries no accuracy-estimate word; the report adds no 0x0C/0x0D bytes.
+  CHECK(q.rawAccuracy == 0);
+  CHECK(q.accuracy == bno085::Accuracy::Unreliable);
+  CHECK(q.seq == 9);
+  const float norm = std::sqrt(q.w * q.w + q.z * q.z);
+  CHECK(nearly(norm, 1.0f, 1e-4f));
+  CHECK(nearly(2.0f * std::acos(q.w) * 57.29578f, 90.0f, 0.01f));
+}
+
+void testSh2AccuracyStatusDecoding() {
+  const bno085::Accuracy expected[4] = {
+      bno085::Accuracy::Unreliable, bno085::Accuracy::Low,
+      bno085::Accuracy::Medium, bno085::Accuracy::High};
+  for (uint8_t value = 0; value < 4; ++value) {
+    Sh2Fixture fx;
+    const std::vector<uint8_t> report =
+        makeRotationVector(1, 0, 0, 0, 16384, value, 0, 0);
+    fx.sh2.handlePayload(3, report.data(),
+                         static_cast<uint16_t>(report.size()), 0);
+    CHECK(fx.quaternionCalls == 1);
+    CHECK(fx.lastQuaternion.accuracy == expected[value]);
+  }
+
+  // The delay occupies status bits 7:2 and must not leak into the accuracy.
+  Sh2Fixture fx;
+  const std::vector<uint8_t> delayed =
+      makeRotationVector(1, 0, 0, 0, 16384, 0, 0x3FF, 0);
+  fx.sh2.handlePayload(3, delayed.data(),
+                       static_cast<uint16_t>(delayed.size()), 0);
+  CHECK(fx.lastQuaternion.accuracy == bno085::Accuracy::Unreliable);
+  CHECK(fx.lastQuaternion.delayTicks == 0x3FF);
+}
+
+void testGameRotationVectorTruncatedAndBadId() {
+  Sh2Fixture fx;
+  std::vector<uint8_t> report = makeGameRotationVector(1, 0, 0, 0, 16384, 0, 0);
+  report.resize(11);
+  fx.sh2.handlePayload(3, report.data(),
+                       static_cast<uint16_t>(report.size()), 0);
+  CHECK(fx.quaternionCalls == 0);
+  CHECK(fx.sh2.stats().unknownReports == 1);
+
+  bno085::sh2::GameRotationVector grv;
+  std::vector<uint8_t> wrong = makeGameRotationVector(1, 0, 0, 0, 16384, 0, 0);
+  wrong[0] = 0x07;
+  CHECK(!bno085::sh2::decodeGameRotationVector(wrong.data(), 12, grv));
+
+  std::vector<uint8_t> shortGrv = makeGameRotationVector(1, 0, 0, 0, 16384, 0, 0);
+  shortGrv.resize(8);
+  CHECK(!bno085::sh2::decodeGameRotationVector(shortGrv.data(), 8, grv));
+}
+
+void testQuaternionSignEquivalence() {
+  // q and -q are the same orientation. The decoder preserves the device sign,
+  // so both encodings must give the same rotation angle and unit norm.
+  Sh2Fixture fx;
+  const std::vector<uint8_t> report =
+      makeRotationVector(1, 11585, 0, 0, 11585, 3, 0, 0);
+  fx.sh2.handlePayload(3, report.data(),
+                       static_cast<uint16_t>(report.size()), 0);
+  const bno085::Quaternion a = fx.lastQuaternion;
+
+  Sh2Fixture negated;
+  const std::vector<uint8_t> mirrored =
+      makeRotationVector(1, -11585, 0, 0, -11585, 3, 0, 0);
+  negated.sh2.handlePayload(3, mirrored.data(),
+                            static_cast<uint16_t>(mirrored.size()), 0);
+  const bno085::Quaternion b = negated.lastQuaternion;
+
+  CHECK(nearly(2.0f * std::acos(a.w), 2.0f * std::acos(-b.w), 1e-5f));
+  CHECK(nearly(std::sqrt(a.w * a.w + a.x * a.x), 1.0f, 1e-4f));
+  CHECK(nearly(std::sqrt(b.w * b.w + b.x * b.x), 1.0f, 1e-4f));
+  CHECK(a.rawX == -b.rawX);
+  CHECK(a.rawW == -b.rawW);
+}
+
+void testSensorAcceptsGameRotationVector() {
+  SensorFixture fx;
+  fx.config.report = bno085::Report::GameRotationVector;
+  CHECK(fx.sensor.begin(fx.manager, fx.config, 0).ok());
+  CHECK(fx.sensor.diagnostics().primaryReport ==
+        bno085::Report::GameRotationVector);
+
+  fx.hal.queuePacket(makePacket(0, 0, std::vector<uint8_t>(8, 0x42)));
+  fx.hal.queuePacket(makePacket(1, 0, std::vector<uint8_t>(1, 0x01)));
+  fx.sensor.update();
+  CHECK(fx.sensor.state() == bno085::State::Identifying);
+
+  fx.hal.queuePacket(makePacket(2, 0, makeProductId(10004158u, 1u, 2, 3, 1)));
+  fx.sensor.update();
+  CHECK(fx.sensor.state() == bno085::State::Configuring);
+
+  fx.sensor.update();  // set feature 0x08 (completes on send)
+  fx.sensor.update();  // -> StageGetFeature
+
+  // Only the configured report's response lets the sensor reach Streaming.
+  fx.hal.queuePacket(makePacket(2, 1, makeGetFeatureResponse(0x08, 10000)));
+  fx.sensor.update();
+  CHECK(fx.sensor.state() == bno085::State::Streaming);
+
+  fx.hal.queuePacket(
+      makePacket(3, 0, makeGameRotationVector(0, 0, 0, 11585, 11585, 0, 0)));
+  fx.sensor.update();
+  bno085::Quaternion q;
+  CHECK(fx.sensor.latest(q));
+  CHECK(q.source == bno085::Report::GameRotationVector);
+  CHECK(fx.sensor.diagnostics().reportsDecoded == 1);
+}
+
 void testSh2DelayField() {
   Sh2Fixture fx;
   const std::vector<uint8_t> report =
@@ -1432,7 +1577,7 @@ void testSensorObservationTimestampSharedByDrain() {
 
 void testSensorRejectsUnsupportedReport() {
   SensorFixture fx;
-  fx.config.report = bno085::Report::GameRotationVector;
+  fx.config.report = bno085::Report::GeomagneticRotationVector;
   const bno085::Status status = fx.sensor.begin(fx.manager, fx.config, 0);
   CHECK(!status.ok());
   CHECK(status.code == bno085::Status::InvalidConfig);
@@ -1660,7 +1805,7 @@ void testManagerRejectsInvalidConfig() {
   CHECK(bno085::Manager::validate(good, t.hals, &c, 1).code ==
         bno085::Status::InvalidConfig);
   c = t.configs[0];
-  c.report = bno085::Report::GameRotationVector;
+  c.report = bno085::Report::GeomagneticRotationVector;
   CHECK(bno085::Manager::validate(good, t.hals, &c, 1).code ==
         bno085::Status::InvalidConfig);
   c = t.configs[0];
@@ -2557,6 +2702,11 @@ int main() {
       {"sensor_spi_counters_mirrored", testSensorSpiCountersAreMirrored},
       {"node_validation_restart", testNodeValidationAndRestart},
       {"node_output_disabled", testNodeOutputDisabledByDefault},
+      {"sh2_game_rotation_vector_decode", testSh2GameRotationVectorDecode},
+      {"sh2_accuracy_status_decoding", testSh2AccuracyStatusDecoding},
+      {"sh2_grv_truncated_and_bad_id", testGameRotationVectorTruncatedAndBadId},
+      {"quaternion_sign_equivalence", testQuaternionSignEquivalence},
+      {"sensor_accepts_game_rotation_vector", testSensorAcceptsGameRotationVector},
   };
 
   std::printf("BNO085Multi host tests (%u cases)\n", static_cast<unsigned>(sizeof(tests) / sizeof(tests[0])));

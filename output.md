@@ -2656,3 +2656,167 @@ GPIO14 is the PS0/WAKE output: configured as output, driven high as the wake lin
 ## 11. What was and was not independently checked (post-commit)
 
 Re-verified against the committed tree: `git status` clean, `git log` shows `b653c82` containing all 9 paths, the counter fix and regression test are present in source, and the native suite rebuilt to **1065 checks / 0 failures** at this HEAD. The hardware measurements above are the session's captured logs (`build/phys_*.log`, gitignored) and were not re-run after the commit; the sketch and driver bytes are unchanged by the commit itself.
+
+---
+
+# Orientation accuracy and accuracy-status investigation — 2026-12-06
+
+**Scope:** code/data investigation only. No flash, no COM11 access, no wiring or
+pin changes, no sensor configuration change. Branch `main`, initial HEAD `012ad37`.
+
+## 1. Data and method
+
+Source: the attached capture `ESP-ROMesp32s3-20210327.txt` (5 sections × 20
+`RV` lines). Analyzer: `build/analyze_orientation.py` (gitignored), run as
+`python build/analyze_orientation.py`; it parses the raw file directly, aligns
+quaternion signs to the first sample of a section, averages component-wise,
+normalizes, and computes relative rotations with
+`q_rel = conj(q_ref) * q_test` (body frame) and `q_test * conj(q_ref)` (world
+frame) with shortest-arc angle/axis.
+
+**Component order.** The firmware prints `q=%.5f %.5f %.5f %.5f` from
+`q.w, q.x, q.y, q.z` (`examples/03_NodeSingleSensor`, same as
+`01_SingleSensor`'s `q w= x= y= z=`), so the raw columns are **(w, x, y, z)**.
+The prior summary labelled them (x, y, z, w); that label is wrong, but the
+relative-angle arithmetic was consistent with the printed columns, which is why
+its four angles reproduce exactly below.
+
+## 2. Recalculated measurements
+
+| Section | Samples | Mean q (w, x, y, z) | \|q\| | Mean absolute orientation |
+|---|---:|---|---:|---|
+| stationary, random table spot | 20 | +0.65447 +0.02319 −0.00055 −0.75573 | 1.000000 | 98.24° about (0.031, −0.001, −1.000) |
+| reference (table edge) | 20 | +0.67240 +0.02602 −0.00004 −0.73973 | 1.000000 | 95.49° about (0.035, 0.000, −0.999) |
+| "−90° Z" | 20 | +0.85633 +0.01296 −0.00179 −0.51626 | 1.000000 | 62.19° about (0.025, −0.004, −0.999) |
+| "−90° X" | 20 | +0.38340 −0.36517 +0.59776 −0.60195 | 1.000000 | 134.91° about (−0.395, 0.647, −0.652) |
+| "−90° Y" | 20 | +0.70383 +0.01271 −0.71014 −0.01289 | 1.000000 | 90.53° about (0.018, −1.000, −0.018) |
+
+Logged norms are 1.0000 for all 100 samples. Stationary per-component spread is
+one LSB or less (e.g. w sd 2.1e-5, range 6e-5; x/y/z range 0–1.2e-4), i.e.
+**repeatability is excellent**; that says nothing about accuracy.
+
+Relative to the reference (body-frame axis; world-frame axis differs only by the
+reference rotation, angles are identical):
+
+| Test | q_rel (w, x, y, z) | Angle | Body-frame axis | Per-sample sd |
+|---|---|---:|---|---:|
+| stationary → reference | +0.99971 −0.00106 −0.00285 −0.02401 | 2.77° | (−0.044, −0.118, −0.992) | 0.002° |
+| "−90° Z" | +0.95803 −0.01227 −0.00501 +0.28636 | 33.32° | (−0.043, −0.018, +0.999) | 0.003° |
+| "−90° X" | +0.69355 −0.69772 +0.11616 −0.13667 | 92.18° | (−0.969, +0.161, −0.190) | 0.004° |
+| "−90° Y" | +0.48315 +0.51554 −0.46841 +0.53046 | 122.22° | (+0.589, −0.535, +0.606) | 0.006° |
+
+Session structure: every section restarts at `seq=0..19`, and every section's
+`tMeas` lies in 15 520 843–15 711 802 µs. The hub clock resets on reset, so these
+are five separate boots captured ~15.5 s after each; calibration and reference
+continuity cannot be assumed across sections. `dt` (tHost − tMeas) is 2.1–3.8 ms
+throughout with no drift.
+
+## 3. Root-cause assessment
+
+### Confirmed
+
+1. **Report selection is Rotation Vector (0x05), not GRV.** `Sensor` hard-coded
+   `Report::RotationVector` into Set Feature / Get Feature, and the SH-2 decoder
+   only special-cased report ID 0x05. Rotation Vector fuses accelerometer,
+   gyroscope **and magnetometer** (datasheet 1000-3927 §1.3; SH-2 1000-3625
+   §6.5.18). Its yaw is magnetometer-referenced.
+2. **Accuracy decoding is correct; `acc=unreliable` is the device's report.**
+   Status byte bits 1:0 are accuracy (0 unreliable … 3 high), bits 7:2 are the
+   delay; the code uses `status & 0x03` and reconstructs the 14-bit delay from
+   bits 7:2 plus byte 3 exactly as the SH-2 reference does. All 100 samples
+   report 0. This is not a firmware default or a misread field.
+3. **The quaternion math is not the problem.** Relative angles reproduce the
+   earlier numbers to 0.01° with per-sample sd ≤ 0.006°, are sign-invariant, and
+   the captured quaternions are unit norm to 1e-4. Component mapping
+   (x=i, y=j, z=k, w=real) matches the SH-2 report.
+4. **The absolute orientations are yaw-only for the first three positions**
+   (95–98° and 62° about the sensor Z axis, x,y ≈ 0), i.e. the board lay flat and
+   the three poses differ almost purely in heading. The "−90° X" pose is a clean
+   92.18° rotation about the sensor X axis (axis −0.969), consistent with the
+   intended −90° X rotation being measured correctly.
+5. **The "−90° Z" pose changed heading by only 33.32°** about the same Z axis,
+   not 90°. Heading is exactly the magnetometer-dependent degree of freedom, and
+   the magnetometer was never calibrated in any of the five boots (stationary,
+   no motion, fresh session each time). This is the supported explanation for the
+   33° result: the uncalibrated/disturbed magnetic heading displaced the absolute
+   yaw at the new pose.
+
+### Likely
+
+- The "−90° Y" result (122.22° about a diagonal axis) mixes heading error with
+  an unknown physical pose: all three "test" sections are separate boots with no
+  reference continuity, and the documented procedure (pick up, re-place on a
+  café table) allows extra tilt/yaw. The data cannot separate a physical pose
+  error from a magnetic-heading error here.
+- Stationary repeatability being excellent while accuracy is `unreliable` is
+  expected: the hub is stable but not confident in heading. Stability ≠ accuracy.
+
+### Unresolved
+
+- The physical axis of each test cannot be established from this dataset; the
+  Y result in particular cannot be attributed without a controlled fixture.
+- Whether the magnetometer was disturbed by the table (metal) or simply
+  uncalibrated cannot be distinguished without a calibration/clean-field run.
+- The earlier "2.77°" initial-vs-reference difference is physically plausible
+  (different table location) and is not evidence of drift either way.
+- SH-2 reference code annotates the status delay as an exponent in newer
+  revisions; the manual (1000-3625) and this driver use the 14-bit/100 µs
+  layout. Delay decoding was not changed because the measured `dt` is sane; it
+  is irrelevant to the accuracy question.
+
+## 4. Correction implemented
+
+`acc=unreliable` is genuine for Rotation Vector on an uncalibrated magnetometer,
+and yaw (the failing axis) is magnetometer-derived. The justified correction is
+therefore not to change quaternion math — it is to make the magnetometer-free
+orientation source selectable:
+
+- **Game Rotation Vector (0x08) support** as an explicit opt-in
+  (`SensorConfig::report = Report::GameRotationVector`). Default remains
+  Rotation Vector; nothing is substituted silently.
+  - `sh2/Sh2Reports.{h,cpp}`: `GameRotationVector` struct + decoder (12 B, Q14,
+    same status/delay header, no accuracy word).
+  - `sh2/Sh2Client.{h,cpp}`: decode 0x08; shared `publishQuaternion()` for timing,
+    epoch, duplicate/gap accounting and delivery, so both modes behave
+    identically.
+  - `BNO085Sensor.cpp`: accept both reports; use `cfg_.report` for Set/Get
+    Feature; streaming log names the report; `configure()` only accepts the
+    configured report.
+  - `BNO085Manager.cpp`: validation accepts both reports.
+  - `BNO085Types.h`: `Diagnostics::primaryReport`.
+  - Latent defect fixed with it: the sensor previously always configured report
+    0x05 even if the config said otherwise (unreachable then, wrong now).
+- Docs: `docs/API.md` now states the grv/rv capabilities, accuracy semantics, the
+  (w,x,y,z) print order and sign equivalence; `README.md` counts/sizes.
+
+## 5. Validation
+
+- Host suite: `cmd.exe //c "test\native\build_msvc.bat"` →
+  **99 cases / 1105 checks, 0 failures, PASS** (was 94/1065). New cases:
+  `sh2_game_rotation_vector_decode`, `sh2_accuracy_status_decoding`,
+  `sh2_grv_truncated_and_bad_id`, `quaternion_sign_equivalence`,
+  `sensor_accepts_game_rotation_vector`.
+- ESP32-S3 compile (`esp32:esp32:esp32s3`, core 3.3.12, `--warnings all`, exit 0,
+  no warnings): `01` 328 566 B / 24 648 B; `02` 330 450 B / 25 128 B; `03`
+- Classification: measurement analysis = **host analysis of captured physical
+  data**; decode/GRV behaviour = **host-tested**; builds = **compile-verified**;
+  GRV on hardware = **not tested** (no hardware access authorized).
+
+## 6. Remaining work
+
+- Fresh measurement with GRV selected, same three rotations, to confirm the
+  relative angles become 90 degrees within the hub's noise.
+- A controlled fixture (level table, marked axes) and a magnetometer-calibration
+  procedure (or saved calibration) to separate physical pose error from heading
+  error for Rotation Vector.
+- Optional: step through known +/-90 degrees about each body axis using the
+  fixture.
+
+## 7. Repository state
+
+Branch `main`; HEAD unchanged (`012ad37`, user commits). Modified:
+`README.md`, `docs/API.md`, `src/BNO085Sensor.cpp`, `src/BNO085Manager.cpp`,
+`src/BNO085Types.h`, `src/sh2/Sh2Client.h`, `src/sh2/Sh2Client.cpp`,
+`src/sh2/Sh2Reports.h`, `src/sh2/Sh2Reports.cpp`,
+`examples/03_NodeSingleSensor/03_NodeSingleSensor.ino`,
+`test/native/README.md`, `test/native/test_main.cpp`, `output.md`; nothing staged.

@@ -198,6 +198,7 @@ struct Diagnostics {
   State state = State::Unconfigured;
   ErrorCode lastError = ErrorCode::None;
   Accuracy lastAccuracy = Accuracy::Unreliable;
+  Report primaryReport = Report::RotationVector;  // report the sensor is configured for
   uint8_t initStage = 0;
 
   ProductInfo product;

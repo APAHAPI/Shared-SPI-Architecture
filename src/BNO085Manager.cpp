@@ -75,7 +75,8 @@ Status Manager::validate(const ManagerConfig& managerConfig,
         !pinValidOrUnset(cfg.wakePin)) {
       return Status{Status::InvalidConfig, i};
     }
-    if (cfg.report != Report::RotationVector) {
+    if (cfg.report != Report::RotationVector &&
+        cfg.report != Report::GameRotationVector) {
       return Status{Status::InvalidConfig, i};
     }
     if (!cfg.reportsValid()) {

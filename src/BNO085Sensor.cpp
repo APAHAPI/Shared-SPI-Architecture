@@ -42,12 +42,14 @@ Status Sensor::begin(const ManagerConfig& managerConfig,
     diag_.lastError = ErrorCode::InvalidConfig;
     return Status{Status::InvalidConfig, index};
   }
-  if (cfg_.report != Report::RotationVector) {
-    // Phase 1 baseline supports the Rotation Vector only. Game Rotation Vector
-    // is never substituted silently.
+  if (cfg_.report != Report::RotationVector &&
+      cfg_.report != Report::GameRotationVector) {
+    // Two orientation sources are supported. Game Rotation Vector is opt-in
+    // only and is never substituted silently for Rotation Vector.
     diag_.lastError = ErrorCode::UnsupportedReport;
     return Status{Status::InvalidConfig, index};
   }
+  diag_.primaryReport = cfg_.report;
   if (cfg_.intervalUs < kMinIntervalUs || !cfg_.reportsValid()) {
     diag_.lastError = ErrorCode::InvalidConfig;
     return Status{Status::InvalidConfig, index};
@@ -330,8 +332,8 @@ void Sensor::advanceInit(uint32_t nowUs) {
         diag_.initStage = static_cast<uint8_t>(stage_);
         stageDeadlineUs_ = nowUs + commandTimeoutUs();
         if (log_.enabled(LogLevel::Info, LogInit)) {
-          log_.log(LogLevel::Info, LogInit, "s%u configuring rotation vector",
-                   index_);
+          log_.log(LogLevel::Info, LogInit, "s%u configuring %s", index_,
+                   reportName(cfg_.report));
         }
       } else if (reached(nowUs, stageDeadlineUs_)) {
         failRecoverable(ErrorCode::Sh2Timeout);
@@ -343,7 +345,7 @@ void Sensor::advanceInit(uint32_t nowUs) {
 
     case StageSetFeature:
       if (!setFeatureSent_) {
-        setFeatureSent_ = sh2_.setFeature(static_cast<uint8_t>(Report::RotationVector),
+        setFeatureSent_ = sh2_.setFeature(static_cast<uint8_t>(cfg_.report),
                                          cfg_.intervalUs, nowUs);
         if (!setFeatureSent_) {
           nextAttemptUs_ = nowUs + kRetryIntervalUs;
@@ -352,7 +354,7 @@ void Sensor::advanceInit(uint32_t nowUs) {
           // new period is applied (datasheet 1.3.5). An explicit request sent
           // immediately after the Set Feature is answered from the old config
           // (a zero interval), so wait for the hub's own response instead.
-          sh2_.expectFeatureResponse(static_cast<uint8_t>(Report::RotationVector),
+          sh2_.expectFeatureResponse(static_cast<uint8_t>(cfg_.report),
                                      nowUs, kFeatureApplyTimeoutUs);
         }
         break;
@@ -368,9 +370,9 @@ void Sensor::advanceInit(uint32_t nowUs) {
         failRecoverable(ErrorCode::Sh2Timeout);
       } else if (!sh2_.busy() && reached(nowUs, nextAttemptUs_)) {
         setFeatureSent_ = sh2_.setFeature(
-            static_cast<uint8_t>(Report::RotationVector), cfg_.intervalUs, nowUs);
+            static_cast<uint8_t>(cfg_.report), cfg_.intervalUs, nowUs);
         if (setFeatureSent_) {
-          sh2_.expectFeatureResponse(static_cast<uint8_t>(Report::RotationVector),
+          sh2_.expectFeatureResponse(static_cast<uint8_t>(cfg_.report),
                                      nowUs, kFeatureApplyTimeoutUs);
         }
         nextAttemptUs_ = nowUs + kRetryIntervalUs;
@@ -427,7 +429,8 @@ void Sensor::enterStreaming() {
   }
   if (log_.enabled(LogLevel::Info, LogInit)) {
     log_.log(LogLevel::Info, LogInit,
-             "s%u streaming at %luus (requested %luus)", index_,
+             "s%u streaming %s at %luus (requested %luus)", index_,
+             reportName(cfg_.report),
              static_cast<unsigned long>(diag_.grantedIntervalUs),
              static_cast<unsigned long>(cfg_.intervalUs));
   }
@@ -521,7 +524,7 @@ Status Sensor::recover() {
 
 bool Sensor::configure(Report report, uint32_t intervalUs) {
   if (stage_ != StageStream) return false;
-  if (report != Report::RotationVector) return false;  // Phase 1 baseline
+  if (report != cfg_.report) return false;  // one orientation source at a time
   if (intervalUs < kMinIntervalUs) return false;
   // One SH-2 operation in flight per device: a second Set Feature would
   // overwrite the pending request's expectation and could be completed by the

@@ -135,11 +135,28 @@ Rules enforced at `begin()`:
 | `csPin != intPin`, `csPin != resetPin` | `Status::DuplicatePin` |
 | `intervalUs >= 1000` (device floor is report-dependent) | `InvalidConfig` |
 | `extraCount <= kMaxExtraReports` | `InvalidConfig` |
+| `report` is `RotationVector` or `GameRotationVector` | `InvalidConfig` |
 | `allowGrvFallback` only if explicitly set | never enabled implicitly |
 
-**Game Rotation Vector is never substituted silently.** `allowGrvFallback` defaults to
-`false`; if a device does not support Rotation Vector and the user opted in, every
-record carries flag bit 0 (source = GRV) and an `ERROR` frame is emitted once.
+**Game Rotation Vector is opt-in, never substituted silently.** Set
+`SensorConfig::report = Report::GameRotationVector` to run the magnetometer-free
+orientation source; the default stays `RotationVector`. `allowGrvFallback` (the
+implicit fallback when Rotation Vector is unsupported) defaults to `false` and is
+still not implemented: if a device does not support Rotation Vector and the user
+opted in, every record carries flag bit 0 (source = GRV) and an `ERROR` frame is
+emitted once.
+
+| Report | Fuses | Magnetometer heading | Accuracy estimate |
+| --- | --- | --- | --- |
+| `RotationVector` (0x05) | accel + gyro + mag | yes (absolute yaw) | Q12 word + status bits 1:0 |
+| `GameRotationVector` (0x08) | accel + gyro | no (yaw has no absolute reference) | status bits 1:0 only; **no Q12 word** |
+
+Rotation Vector needs a calibrated magnetometer for a trustworthy heading; on an
+uncalibrated or magnetically disturbed setup the hub reports accuracy `unreliable`
+(status bits 1:0 = 0) even though the quaternion is unit norm and stable. Tilt is
+still gravity-referenced. Game Rotation Vector avoids magnetic disturbances and
+absolute-heading jumps and is the appropriate source for relative body-segment
+tracking; it drifts slowly in yaw.
 
 ### 2.4 `ManagerConfig`
 
@@ -200,7 +217,18 @@ struct Quaternion {
 
 Mapping from the SH-2 report (`i, j, k, real`): `x = i / 16384`, `y = j / 16384`,
 `z = k / 16384`, `w = real / 16384`. This mapping is fixed and documented because
-quaternion component-order mistakes are silent.
+quaternion component-order mistakes are silent. Note the struct's member order
+(`w, x, y, z`) and the examples' serial format (`q w=… x=… y=… z=…`, and
+`q=w x y z` in the bench harness): a reader that assumes `x y z w` misreads the
+absolute orientation. Relative rotations are unaffected by that mix-up.
+
+`accuracy` comes from the report's status byte bits 1:0 for both orientation
+reports. For `GameRotationVector` the report has no separate accuracy word, so
+`rawAccuracy` is 0; treat the label as the hub's fusion status, not a calibrated
+heading quality. `Diagnostics::primaryReport` names the configured source.
+
+A quaternion and its negation describe the same orientation; the library preserves
+the device sign and never flips it.
 
 `tMeasUs` is reconstructed exactly as the datasheet specifies: host observation
 timestamp, minus the timebase reference, plus the report's delay field. `tHostUs` is that
@@ -372,7 +400,7 @@ HAL:
 | `csPin` 0..48; `intPin`/`resetPin`/`wakePin` `-1` or 0..48 | `InvalidConfig` |
 | any configured control pin reused across CS/INT/NRST/WAKE or across sensors | `DuplicatePin` |
 | a control pin equal to a configured bus pin | `DuplicatePin` |
-| `report != RotationVector`, invalid interval, `extraCount != 0` | `InvalidConfig` |
+| `report` not `RotationVector`/`GameRotationVector`, invalid interval, `extraCount != 0` | `InvalidConfig` |
 
 `-1` optional pins may repeat (polled INT, software reset, no WAKE). Bus-pin
 collision checks require `sckPin`/`misoPin`/`mosiPin` to be set explicitly; with
@@ -489,7 +517,9 @@ destructor calls it.
 restricted: it is refused while an SH-2 operation is in flight (`sh2_.busy()`), it is
 only accepted in `Streaming`, and it does **not** verify the interval the hub
 actually granted. Treat it as fire-and-forget configuration; the verified path is
-`begin()`. `resetGroup` and `allowGrvFallback` are still accepted but inert.
+`begin()`. `resetGroup` and `allowGrvFallback` are still accepted but inert (a Game
+Rotation Vector *mode* is selectable through `report`, but the implicit fallback is
+not implemented).
 
 ---
 

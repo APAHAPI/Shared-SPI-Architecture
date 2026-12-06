@@ -66,7 +66,11 @@ sh test/native/build_gcc.sh
 
 Both print `RESULT: PASS` and exit non-zero on failure.
 
-The current suite is **94 cases / 1065 checks, 0 failures** (MSVC 2022 run, 2026-12-05).
+The current suite is **99 cases / 1105 checks, 0 failures** (MSVC 2022 run, 2026-12-06).
+
+Orientation coverage includes Rotation Vector and Game Rotation Vector decode,
+all four accuracy states with delay-bit isolation, truncated/wrong-ID reports and
+quaternion sign equivalence (`q` and `-q` give the same rotation angle).
 
 `MockHal::transferCount()` returns the number of CS assertions, matching the ESP32
 HAL's definition, so a diagnostics assertion made in a host test means the same thing

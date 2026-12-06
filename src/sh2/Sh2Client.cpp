@@ -301,6 +301,9 @@ void Sh2Client::handleReports(const uint8_t* payload, uint16_t len, uint32_t tUs
       }
     } else if (id == 0x05) {
       handleRotationVector(payload + cursor, reportLen, tUs, referenceDeltaTicks);
+    } else if (id == 0x08) {
+      handleGameRotationVector(payload + cursor, reportLen, tUs,
+                               referenceDeltaTicks);
     } else if (handlers_.sensorReport != nullptr) {
       handlers_.sensorReport(handlers_.context, id, payload + cursor, reportLen, tUs);
     }
@@ -332,32 +335,74 @@ void Sh2Client::handleRotationVector(const uint8_t* report, uint8_t length,
   q.z = static_cast<float>(rv.k) * kQ14Scale;
   q.w = static_cast<float>(rv.real) * kQ14Scale;
   q.rawAccuracy = static_cast<int16_t>(rv.accuracyQ12);
-  q.accuracy = accuracyFromStatus(rv.status);
-  q.tMeasUs = computeMeasTime(tUs, rv.delayTicks, referenceDeltaTicks);
-  q.tHostUs = tUs;
-  q.seq = rv.sequence;
-  q.epoch = static_cast<uint8_t>(epoch_);
   q.source = Report::RotationVector;
-  q.status = rv.status;
-  q.delayTicks = rv.delayTicks;
+  publishQuaternion(q, rv.sequence, rv.status, rv.delayTicks, tUs,
+                    referenceDeltaTicks);
+}
+
+void Sh2Client::handleGameRotationVector(const uint8_t* report, uint8_t length,
+                                         uint32_t tUs,
+                                         int64_t referenceDeltaTicks) {
+  sh2::GameRotationVector grv;
+  if (!sh2::decodeGameRotationVector(report, length, grv)) {
+    ++stats_.badResponses;
+    lastError_ = ErrorCode::Sh2BadResponse;
+    if (log_) {
+      log_->log(LogLevel::Warn, LogSh2,
+                "s%u malformed game rotation vector (%u bytes)", sensorId_,
+                static_cast<unsigned>(length));
+    }
+    return;
+  }
+
+  Quaternion q;
+  q.rawX = grv.i;
+  q.rawY = grv.j;
+  q.rawZ = grv.k;
+  q.rawW = grv.real;
+  q.x = static_cast<float>(grv.i) * kQ14Scale;
+  q.y = static_cast<float>(grv.j) * kQ14Scale;
+  q.z = static_cast<float>(grv.k) * kQ14Scale;
+  q.w = static_cast<float>(grv.real) * kQ14Scale;
+  // The Game Rotation Vector report has no accuracy-estimate word. Zero is the
+  // honest value: the report simply does not carry one.
+  q.rawAccuracy = 0;
+  q.source = Report::GameRotationVector;
+  publishQuaternion(q, grv.sequence, grv.status, grv.delayTicks, tUs,
+                    referenceDeltaTicks);
+}
+
+void Sh2Client::publishQuaternion(Quaternion& q, uint8_t reportSequence,
+                                  uint8_t status, uint16_t delayTicks,
+                                  uint32_t tUs,
+                                  int64_t referenceDeltaTicks) {
+  // Status bits 1:0 are the accuracy for both orientation reports (SH-2
+  // 1000-3625, common report fields; bits 7:2 carry the delay, not accuracy).
+  q.accuracy = accuracyFromStatus(status);
+  q.tMeasUs = computeMeasTime(tUs, delayTicks, referenceDeltaTicks);
+  q.tHostUs = tUs;
+  q.seq = reportSequence;
+  q.epoch = static_cast<uint8_t>(epoch_);
+  q.status = status;
+  q.delayTicks = delayTicks;
   q.valid = true;
 
   // The BNO085 retries a report if the host misses its response window, so an
   // identical (sequence, measurement time) pair is a retransmission.
-  if (haveQuaternion_ && rv.sequence == lastQuatSeq_ &&
+  if (haveQuaternion_ && reportSequence == lastQuatSeq_ &&
       q.tMeasUs == lastQuatTMeasUs_) {
     ++stats_.duplicates;
     if (log_) {
       log_->log(LogLevel::Debug, LogData, "s%u duplicate report seq=%u ignored",
-                sensorId_, static_cast<unsigned>(rv.sequence));
+                sensorId_, static_cast<unsigned>(reportSequence));
     }
     return;
   }
 
   if (haveQuaternion_) {
     const uint8_t expected = static_cast<uint8_t>(lastQuatSeq_ + 1);
-    if (rv.sequence != expected) {
-      const uint8_t gap = static_cast<uint8_t>(rv.sequence - expected);
+    if (reportSequence != expected) {
+      const uint8_t gap = static_cast<uint8_t>(reportSequence - expected);
       stats_.reportGaps = static_cast<uint32_t>(stats_.reportGaps + gap);
       if (log_) {
         log_->log(LogLevel::Warn, LogData, "s%u report gap: %u missing", sensorId_,
@@ -367,16 +412,17 @@ void Sh2Client::handleRotationVector(const uint8_t* report, uint8_t length,
   }
 
   haveQuaternion_ = true;
-  lastQuatSeq_ = rv.sequence;
+  lastQuatSeq_ = reportSequence;
   lastQuatTMeasUs_ = q.tMeasUs;
   ++stats_.reports;
 
   if (log_) {
     log_->log(LogLevel::Debug, LogData,
-              "s%u RV q=(%.4f,%.4f,%.4f,%.4f) acc=%s seq=%u delay=%u tMeas=%lu", sensorId_,
-              static_cast<double>(q.w), static_cast<double>(q.x),
-              static_cast<double>(q.y), static_cast<double>(q.z),
-              accuracyName(q.accuracy), static_cast<unsigned>(q.seq),
+              "s%u %s q=(w=%.4f,x=%.4f,y=%.4f,z=%.4f) acc=%s seq=%u delay=%u tMeas=%lu",
+              sensorId_, reportName(q.source), static_cast<double>(q.w),
+              static_cast<double>(q.x), static_cast<double>(q.y),
+              static_cast<double>(q.z), accuracyName(q.accuracy),
+              static_cast<unsigned>(q.seq),
               static_cast<unsigned>(q.delayTicks),
               static_cast<unsigned long>(q.tMeasUs));
   }
